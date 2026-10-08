@@ -609,6 +609,15 @@ impl VsockMuxer {
             unix.confirm_connect(pkt);
             proxy_map.insert(id, Mutex::new(Box::new(unix)));
             self.process_proxy_update(id, update);
+        } else {
+            debug!(
+                "no unix socket mapped for port {}, sending rst",
+                pkt.dst_port()
+            );
+            self.push_packet(MuxerRx::Reset {
+                local_port: pkt.dst_port(),
+                peer_port: pkt.src_port(),
+            });
         }
     }
 
@@ -751,5 +760,60 @@ impl VsockMuxer {
             _ => warn!("stream: unhandled op={}", pkt.op()),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vm_memory::{Bytes, GuestAddress};
+
+    use super::*;
+    use crate::virtio::queue::tests::VirtQueue as GuestQueue;
+    use crate::virtio::vsock::packet::VSOCK_PKT_HDR_SIZE;
+
+    #[test]
+    fn streams_that_reach_no_host_socket_are_reset() {
+        const DEAD_PORT: u32 = 620;
+        const UNMAPPED_PORT: u32 = 621;
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
+        let rx = GuestQueue::new(GuestAddress(0), &mem, 2);
+        let dead = PathBuf::from("/nonexistent/krun.sock");
+        let mut muxer = VsockMuxer::new(
+            3,
+            None,
+            Some(HashMap::from([(DEAD_PORT, (dead, false))])),
+            TsiFlags::empty(),
+        );
+        muxer.mem = Some(mem.clone());
+        muxer.queue = Some(Arc::new(Mutex::new(rx.create_queue())));
+
+        for port in [DEAD_PORT, UNMAPPED_PORT] {
+            let tx = GuestQueue::new(GuestAddress(0x2000), &mem, 2);
+            mem.write_slice(&[0; VSOCK_PKT_HDR_SIZE], GuestAddress(0x4000))
+                .unwrap();
+            tx.dtable[0].set(0x4000, VSOCK_PKT_HDR_SIZE as u32, 0, 0);
+            tx.avail.ring[0].set(0);
+            tx.avail.idx.set(1);
+            let mut queue = tx.create_queue();
+            let head = queue.pop(&mem).unwrap();
+            let mut pkt = VsockPacket::from_tx_virtq_head(&head).unwrap();
+            pkt.set_op(uapi::VSOCK_OP_REQUEST)
+                .set_dst_cid(uapi::VSOCK_HOST_CID)
+                .set_src_port(1024)
+                .set_dst_port(port);
+
+            muxer.send_stream_pkt(&pkt).unwrap();
+
+            let replies: Vec<_> = std::iter::from_fn(|| muxer.rxq.lock().unwrap().pop()).collect();
+            assert!(
+                matches!(
+                    replies.last(),
+                    Some(MuxerRx::Reset { local_port, peer_port: 1024 }) if *local_port == port
+                ),
+                "{replies:?}"
+            );
+            assert!(muxer.proxy_map.read().unwrap().is_empty());
+        }
     }
 }
