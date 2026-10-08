@@ -9,7 +9,7 @@ use super::defs::uapi;
 use super::muxer_rxq::{rx_to_pkt, MuxerRxQ};
 use super::muxer_thread::MuxerThread;
 use super::packet::{TsiConnectReq, TsiGetnameRsp, VsockPacket};
-use super::proxy::{Proxy, ProxyRemoval, ProxyUpdate};
+use super::proxy::{Proxy, ProxyRemoval, ProxyStatus, ProxyUpdate};
 use super::reaper::ReaperThread;
 #[cfg(target_os = "macos")]
 use super::timesync::TimesyncThread;
@@ -591,6 +591,21 @@ impl VsockMuxer {
                 addr: SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 0).into(),
             };
             let update = unix.connect(pkt, tsi);
+            if !matches!(
+                unix.status(),
+                ProxyStatus::Connected | ProxyStatus::Connecting
+            ) {
+                error!(
+                    "error connecting unix proxy for port {} to {}, sending rst",
+                    pkt.dst_port(),
+                    path.display()
+                );
+                self.push_packet(MuxerRx::Reset {
+                    local_port: pkt.dst_port(),
+                    peer_port: pkt.src_port(),
+                });
+                return;
+            }
             unix.confirm_connect(pkt);
             proxy_map.insert(id, Mutex::new(Box::new(unix)));
             self.process_proxy_update(id, update);
