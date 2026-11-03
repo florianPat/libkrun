@@ -258,6 +258,27 @@ impl VsockMuxer {
         }
     }
 
+    /// Applies `f` to a proxy. Returns false if there is none with this id.
+    fn update_proxy(&self, id: u64, f: impl FnOnce(&mut dyn Proxy) -> ProxyUpdate) -> bool {
+        let update = self.proxy_map.read().unwrap().get(&id).map(|proxy| {
+            let mut proxy = proxy.lock().unwrap();
+            let mut update = f(proxy.as_mut());
+            // Apply the polling change under the proxy lock so a later event on
+            // the same connection cannot rearm it after we stopped polling.
+            if let Some((id, fd, events)) = update.polling.take() {
+                self.update_polling(id, fd, events);
+            }
+            update
+        });
+        match update {
+            Some(update) => {
+                self.process_proxy_update(id, update);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn process_proxy_create(&self, pkt: &VsockPacket) {
         debug!("proxy create request");
         if let Some(req) = pkt.read_proxy_create() {
@@ -649,48 +670,19 @@ impl VsockMuxer {
     fn process_op_shutdown(&self, pkt: &VsockPacket) {
         debug!("OP_SHUTDOWN");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = self
-            .proxy_map
-            .read()
-            .unwrap()
-            .get(&id)
-            .map(|proxy| proxy.lock().unwrap().shutdown(pkt));
-        if let Some(update) = update {
-            self.process_proxy_update(id, update);
-        }
+        self.update_proxy(id, |proxy| proxy.shutdown(pkt));
     }
 
     fn process_op_credit_update(&self, pkt: &VsockPacket) {
         debug!("OP_CREDIT_UPDATE");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = self.proxy_map.read().unwrap().get(&id).map(|proxy| {
-            let mut proxy = proxy.lock().unwrap();
-            let mut update = proxy.update_peer_credit(pkt);
-            // Apply the polling change under the proxy lock so a later event on
-            // the same connection cannot rearm it after we stopped polling.
-            if let Some((id, fd, events)) = update.polling.take() {
-                self.update_polling(id, fd, events);
-            }
-            update
-        });
-        if let Some(update) = update {
-            self.process_proxy_update(id, update);
-        }
+        self.update_proxy(id, |proxy| proxy.update_peer_credit(pkt));
     }
 
     fn process_stream_rw(&self, pkt: &VsockPacket) {
         debug!("OP_RW");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        if let Some(proxy_lock) = self.proxy_map.read().unwrap().get(&id) {
-            debug!(
-                "allowing OP_RW: src={} dst={}",
-                pkt.src_port(),
-                pkt.dst_port()
-            );
-            let mut proxy = proxy_lock.lock().unwrap();
-            let update = proxy.sendmsg(pkt);
-            self.process_proxy_update(id, update);
-        } else {
+        if !self.update_proxy(id, |proxy| proxy.sendmsg(pkt)) {
             debug!("invalid OP_RW for {}, sending reset", pkt.src_port());
             let mem = match self.mem.as_ref() {
                 Some(m) => m,
@@ -719,21 +711,8 @@ impl VsockMuxer {
     fn process_stream_rst(&self, pkt: &VsockPacket) {
         debug!("OP_RST");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = if let Some(proxy_lock) = self.proxy_map.read().unwrap().get(&id) {
-            debug!(
-                "allowing OP_RST: id={} src={} dst={}",
-                id,
-                pkt.src_port(),
-                pkt.dst_port()
-            );
-            Some(proxy_lock.lock().unwrap().release())
-        } else {
+        if !self.update_proxy(id, |proxy| proxy.release()) {
             debug!("invalid OP_RST for {}", pkt.src_port());
-            None
-        };
-
-        if let Some(update) = update {
-            self.process_proxy_update(id, update);
         }
     }
 

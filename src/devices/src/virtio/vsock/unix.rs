@@ -9,7 +9,7 @@ use nix::sys::socket::{
     accept, bind, connect, listen, recv, send, shutdown, socket, AddressFamily, Backlog, MsgFlags,
     Shutdown, SockFlag, SockType, UnixAddr,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::Wrapping;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -27,6 +27,8 @@ use utils::epoll::EventSet;
 
 use vm_memory::GuestMemoryMmap;
 
+const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
+
 pub struct UnixProxy {
     id: u64,
     cid: u64,
@@ -41,6 +43,8 @@ pub struct UnixProxy {
     control_port: u32,
     peer_shutdown: u32,
     host_read_closed: bool,
+    /// Guest data waiting for room in the host socket.
+    tx_queue: VecDeque<u8>,
     peer_fwd_cnt: Wrapping<u32>,
     peer_buf_alloc: u32,
     tx_cnt: Wrapping<u32>,
@@ -114,6 +118,7 @@ impl UnixProxy {
             control_port,
             peer_shutdown: 0,
             host_read_closed: false,
+            tx_queue: VecDeque::new(),
             fd,
             status: ProxyStatus::Idle,
             mem,
@@ -149,6 +154,7 @@ impl UnixProxy {
             control_port: 0,
             peer_shutdown: 0,
             host_read_closed: false,
+            tx_queue: VecDeque::new(),
             fd,
             status: ProxyStatus::ReverseInit,
             mem,
@@ -166,11 +172,13 @@ impl UnixProxy {
 
     fn switch_to_connected(&mut self) {
         self.status = ProxyStatus::Connected;
+        // Accepted sockets start blocking, and a host peer that stops reading must not
+        // block the thread that serves every other connection and device.
         match fcntl(&self.fd, FcntlArg::F_GETFL) {
             Ok(flags) => match OFlag::from_bits(flags) {
                 Some(flags) => {
-                    if let Err(e) = fcntl(&self.fd, FcntlArg::F_SETFL(flags & !OFlag::O_NONBLOCK)) {
-                        warn!("error switching to blocking: id={}, err={}", self.id, e);
+                    if let Err(e) = fcntl(&self.fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)) {
+                        warn!("error switching to non-blocking: id={}, err={}", self.id, e);
                     }
                 }
                 None => error!("invalid fd flags id={}", self.id),
@@ -206,6 +214,132 @@ impl UnixProxy {
         };
 
         push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
+    }
+
+    fn event_interest(&self) -> EventSet {
+        let mut events = EventSet::empty();
+        if self.status == ProxyStatus::Connected
+            && !self.host_read_closed
+            && self.peer_shutdown != SHUTDOWN_MASK
+        {
+            events |= EventSet::IN;
+        }
+        if !self.tx_queue.is_empty() {
+            events |= EventSet::OUT;
+        }
+        events
+    }
+
+    fn discard(&mut self) -> ProxyUpdate {
+        // A connection that never reached Connected carries no data and is not
+        // registered for polling yet, so there is nothing to reserve its id for.
+        // Keeping it would leave the accepted host socket open, and its peer
+        // blocked, until the reaper reclaims the proxy.
+        let remove_proxy = match self.status {
+            ProxyStatus::ReverseInit | ProxyStatus::Connecting => ProxyRemoval::Immediate,
+            _ => ProxyRemoval::Deferred,
+        };
+        self.status = ProxyStatus::Closed;
+        self.tx_queue = VecDeque::new();
+
+        ProxyUpdate {
+            remove_proxy,
+            polling: Some((self.id, self.fd.as_raw_fd(), EventSet::empty())),
+            ..Default::default()
+        }
+    }
+
+    fn close(&mut self) -> ProxyUpdate {
+        self.push_reset();
+        ProxyUpdate {
+            signal_queue: true,
+            ..self.discard()
+        }
+    }
+
+    /// Writes as much of `buf` as the host socket has room for.
+    fn send_host(&self, buf: &[u8]) -> Result<usize, Errno> {
+        #[cfg(target_os = "macos")]
+        let flags = MsgFlags::empty();
+
+        #[cfg(target_os = "linux")]
+        let flags = MsgFlags::MSG_NOSIGNAL;
+
+        let mut sent = 0;
+        while sent < buf.len() {
+            match send(self.fd.as_raw_fd(), &buf[sent..], flags) {
+                Ok(cnt) => sent += cnt,
+                Err(Errno::EINTR) => continue,
+                Err(Errno::EAGAIN) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(sent)
+    }
+
+    fn close_after_send_error(&mut self, err: Errno) -> ProxyUpdate {
+        // Without a reset the guest's writes get lost and it blocks once its send
+        // window is full.
+        warn!("unix proxy send error: id={}, err={err}", self.id);
+        self.close()
+    }
+
+    /// Returns credit to the guest once enough data was forwarded to the host.
+    fn credit_update(&mut self, update: &mut ProxyUpdate) {
+        if (self.tx_cnt - self.last_tx_cnt_sent).0 < self.peer_buf_alloc / 2 {
+            return;
+        }
+        debug!(
+            "sending credit update: id={}, tx_cnt={}, last_tx_cnt={}",
+            self.id, self.tx_cnt, self.last_tx_cnt_sent
+        );
+        self.last_tx_cnt_sent = self.tx_cnt;
+
+        let rx = MuxerRx::CreditUpdate {
+            local_port: self.local_port,
+            peer_port: self.peer_port,
+            fwd_cnt: self.tx_cnt.0,
+        };
+        push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
+        update.signal_queue = true;
+    }
+
+    fn flush_tx_queue(&mut self, update: &mut ProxyUpdate) {
+        while !self.tx_queue.is_empty() {
+            let chunk = self.tx_queue.as_slices().0;
+            let len = chunk.len();
+            match self.send_host(chunk) {
+                Ok(sent) => {
+                    self.tx_queue.drain(..sent);
+                    self.tx_cnt += Wrapping(sent as u32);
+                    if sent < len {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    *update = self.close_after_send_error(e);
+                    return;
+                }
+            }
+        }
+        if self.tx_queue.is_empty() {
+            self.tx_queue = VecDeque::new();
+            if self.peer_shutdown & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0 {
+                self.shutdown_host(Shutdown::Write);
+            }
+            if self.peer_shutdown == SHUTDOWN_MASK {
+                *update = self.close();
+                return;
+            }
+        }
+        self.credit_update(update);
+        update.polling = Some((self.id, self.fd.as_raw_fd(), self.event_interest()));
+    }
+
+    fn shutdown_host(&self, how: Shutdown) {
+        if let Err(e) = shutdown(self.fd.as_raw_fd(), how) {
+            debug!("error sending shutdown({how:?}) to socket: {e}");
+        }
     }
 
     fn peer_avail_credit(&self) -> usize {
@@ -337,15 +471,12 @@ impl UnixProxy {
 
         // One direction at a time: on macOS, SHUT_RDWR fails with ENOTCONN once the
         // peer has shut down its write side, and the host never sees EOF.
-        if send_off {
-            if let Err(e) = shutdown(self.fd.as_raw_fd(), Shutdown::Write) {
-                debug!("error sending shutdown(Write) to socket: {e}");
-            }
+        // Data still waiting for the host goes out before the write side closes.
+        if send_off && self.tx_queue.is_empty() {
+            self.shutdown_host(Shutdown::Write);
         }
         if recv_off {
-            if let Err(e) = shutdown(self.fd.as_raw_fd(), Shutdown::Read) {
-                debug!("error sending shutdown(Read) to socket: {e}");
-            }
+            self.shutdown_host(Shutdown::Read);
         }
     }
 }
@@ -398,6 +529,11 @@ impl Proxy for UnixProxy {
     }
 
     fn confirm_connect(&mut self, pkt: &VsockPacket) -> Option<ProxyUpdate> {
+        if self.status == ProxyStatus::Closed || self.peer_shutdown == SHUTDOWN_MASK {
+            self.push_reset();
+            return None;
+        }
+
         debug!(
             "confirm_connect: local_port={} peer_port={}, src_port={}, dst_port={}",
             pkt.dst_port(),
@@ -428,60 +564,35 @@ impl Proxy for UnixProxy {
 
     fn sendmsg(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
         let mut update = ProxyUpdate::default();
-        if self.status == ProxyStatus::Closed {
+        if self.status == ProxyStatus::Closed || self.peer_shutdown == SHUTDOWN_MASK {
             return update;
         }
-
-        let ret = if let Some(buf) = pkt.buf() {
-            #[cfg(target_os = "macos")]
-            let flags = MsgFlags::empty();
-
-            #[cfg(target_os = "linux")]
-            let flags = MsgFlags::MSG_NOSIGNAL;
-
-            match send(self.fd.as_raw_fd(), buf, flags) {
-                Ok(sent) => {
-                    if sent != buf.len() {
-                        error!("couldn't set everything: buf={}, sent={}", buf.len(), sent);
-                    }
-                    self.tx_cnt += Wrapping(sent as u32);
-                    sent as i32
-                }
-                Err(Errno::EAGAIN | Errno::EINTR) => 0,
-                Err(err) => {
-                    // Without a reset the guest's writes get lost and it blocks once
-                    // its send window is full.
-                    warn!("unix proxy send error: id={}, err={err}", self.id);
-                    self.push_reset();
-                    self.status = ProxyStatus::Closed;
-                    update.polling = Some((self.id, self.fd.as_raw_fd(), EventSet::empty()));
-                    update.remove_proxy = ProxyRemoval::Deferred;
-                    update.signal_queue = true;
-                    return update;
-                }
-            }
-        } else {
-            -libc::EINVAL
+        let Some(data) = pkt.buf() else {
+            debug!("sendmsg: pkt without buf");
+            return update;
         };
 
-        if ret > 0 && (self.tx_cnt - self.last_tx_cnt_sent).0 >= self.peer_buf_alloc / 2 {
-            debug!(
-                "sending credit update: id={}, tx_cnt={}, last_tx_cnt={}",
-                self.id, self.tx_cnt, self.last_tx_cnt_sent
-            );
-            self.last_tx_cnt_sent = self.tx_cnt;
+        let was_empty = self.tx_queue.is_empty();
+        let sent = if was_empty {
+            match self.send_host(data) {
+                Ok(sent) => sent,
+                Err(e) => return self.close_after_send_error(e),
+            }
+        } else {
+            0
+        };
+        self.tx_cnt += Wrapping(sent as u32);
 
-            let rx = MuxerRx::CreditUpdate {
-                local_port: pkt.dst_port(),
-                peer_port: pkt.src_port(),
-                fwd_cnt: self.tx_cnt.0,
-            };
-
-            push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
-            update.signal_queue = true;
+        let rest = &data[sent..];
+        if self.tx_queue.len() + rest.len() > defs::CONN_TX_BUF_SIZE {
+            warn!("guest exceeded its send credit: id={}", self.id);
+            return self.close();
         }
-
-        debug!("sendmsg ret={ret}");
+        self.tx_queue.extend(rest);
+        if was_empty && !rest.is_empty() {
+            update.polling = Some((self.id, self.fd.as_raw_fd(), self.event_interest()));
+        }
+        self.credit_update(&mut update);
 
         update
     }
@@ -523,7 +634,7 @@ impl Proxy for UnixProxy {
         self.status = ProxyStatus::Connected;
 
         ProxyUpdate {
-            polling: Some((self.id, self.fd.as_raw_fd(), EventSet::IN)),
+            polling: Some((self.id, self.fd.as_raw_fd(), self.event_interest())),
             ..Default::default()
         }
     }
@@ -566,10 +677,11 @@ impl Proxy for UnixProxy {
     }
 
     fn shutdown(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
-        const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
-
         let shutdown = pkt.flags() & SHUTDOWN_MASK;
-        if shutdown == 0 || self.peer_shutdown == SHUTDOWN_MASK {
+        if shutdown == 0
+            || self.peer_shutdown == SHUTDOWN_MASK
+            || self.status == ProxyStatus::Closed
+        {
             return ProxyUpdate::default();
         }
 
@@ -580,12 +692,14 @@ impl Proxy for UnixProxy {
             return ProxyUpdate::default();
         }
 
-        self.push_reset();
-        let mut update = self.release();
-        self.status = ProxyStatus::Closed;
-        update.polling = Some((self.id, self.fd.as_raw_fd(), EventSet::empty()));
-        update.signal_queue = true;
-        update
+        if !self.tx_queue.is_empty() {
+            return ProxyUpdate {
+                polling: Some((self.id, self.fd.as_raw_fd(), self.event_interest())),
+                ..Default::default()
+            };
+        }
+
+        self.close()
     }
 
     fn release(&mut self) -> ProxyUpdate {
@@ -594,19 +708,13 @@ impl Proxy for UnixProxy {
             self.id, self.tx_cnt, self.last_tx_cnt_sent
         );
 
-        // A connection that never reached Connected carries no data and is not
-        // registered for polling yet, so there is nothing to reserve its id for.
-        // Keeping it would leave the accepted host socket open, and its peer
-        // blocked, until the reaper reclaims the proxy.
-        let remove_proxy = match self.status {
-            ProxyStatus::ReverseInit | ProxyStatus::Connecting => ProxyRemoval::Immediate,
-            _ => ProxyRemoval::Deferred,
-        };
-
-        ProxyUpdate {
-            remove_proxy,
-            ..Default::default()
+        // Linux resets a closed socket when its shutdown isn't answered within 8 s. The
+        // data it sent before that is still owed to a slow host peer.
+        if self.peer_shutdown == SHUTDOWN_MASK && !self.tx_queue.is_empty() {
+            return ProxyUpdate::default();
         }
+
+        self.discard()
     }
 
     fn process_event(&mut self, evset: EventSet) -> ProxyUpdate {
@@ -615,10 +723,11 @@ impl Proxy for UnixProxy {
         // A hung-up stream can still contain data, including more than the guest
         // currently has buffers or credit for. Only recv() can establish EOF.
         if evset.contains(EventSet::HANG_UP)
-            && !matches!(
-                self.status,
-                ProxyStatus::Connected | ProxyStatus::WaitingCreditUpdate
-            )
+            && (self.peer_shutdown == SHUTDOWN_MASK
+                || !matches!(
+                    self.status,
+                    ProxyStatus::Connected | ProxyStatus::WaitingCreditUpdate
+                ))
         {
             debug!("process_event: HANG_UP");
 
@@ -638,7 +747,7 @@ impl Proxy for UnixProxy {
 
         if evset.intersects(EventSet::IN | EventSet::HANG_UP) {
             debug!("process_event: IN");
-            if self.status == ProxyStatus::Connected {
+            if self.event_interest().contains(EventSet::IN) {
                 let (signal_queue, wait_credit) = self.recv_pkt();
                 update.signal_queue = signal_queue;
 
@@ -658,14 +767,10 @@ impl Proxy for UnixProxy {
                         self.id
                     );
 
-                    self.push_reset();
-                    update.signal_queue = true;
-                    update.polling = Some((self.id(), self.fd.as_raw_fd(), EventSet::empty()));
-                    update.remove_proxy = ProxyRemoval::Deferred;
-                    return update;
+                    return self.close();
                 } else if self.host_read_closed || self.status == ProxyStatus::WaitingCreditUpdate {
                     debug!("process_event: disabling read polling");
-                    update.polling = Some((self.id(), self.fd.as_raw_fd(), EventSet::empty()));
+                    update.polling = Some((self.id, self.fd.as_raw_fd(), self.event_interest()));
                 }
             } else {
                 debug!("EventSet::IN while not connected: {:?}", self.status);
@@ -679,8 +784,10 @@ impl Proxy for UnixProxy {
                 self.push_connect_rsp(0);
                 update.signal_queue = true;
                 update.polling = Some((self.id(), self.fd.as_raw_fd(), EventSet::IN));
+            } else if !self.tx_queue.is_empty() {
+                self.flush_tx_queue(&mut update);
             } else {
-                error!("EventSet::OUT while not connecting");
+                debug!("EventSet::OUT with nothing to send: {:?}", self.status);
             }
         }
 
@@ -892,8 +999,6 @@ mod tests {
         f(&pkt)
     }
 
-    const FULL_SHUTDOWN: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
-
     #[test]
     fn host_half_close_leaves_the_guest_able_to_reply() {
         let mem = memory();
@@ -914,7 +1019,7 @@ mod tests {
         assert!(update.polling.is_none());
 
         with_packet(&mem, 0, b"reply", |pkt| proxy.sendmsg(pkt));
-        let update = with_packet(&mem, FULL_SHUTDOWN, &[], |pkt| proxy.shutdown(pkt));
+        let update = with_packet(&mem, SHUTDOWN_MASK, &[], |pkt| proxy.shutdown(pkt));
         assert_eq!(update.polling.unwrap().2, EventSet::empty());
         let mut reply = Vec::new();
         peer.read_to_end(&mut reply).unwrap();
@@ -934,5 +1039,89 @@ mod tests {
 
         with_packet(&mem, 0, b"lost", |pkt| proxy.sendmsg(pkt));
         assert_eq!(ring.used.idx.get(), 1);
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Streams `data` from the guest and returns the events the proxy wants to be polled for.
+    fn stream(mem: &GuestMemoryMmap, proxy: &mut UnixProxy, data: &[u8]) -> EventSet {
+        let mut polled = EventSet::IN;
+        for chunk in data.chunks(4096) {
+            let update = with_packet(mem, 0, chunk, |pkt| proxy.sendmsg(pkt));
+            if let Some((_, _, events)) = update.polling {
+                polled = events;
+            }
+        }
+        polled
+    }
+
+    /// Reads on the host until the proxy has nothing left to write.
+    fn drain(proxy: &mut UnixProxy, peer: &mut UnixStream, len: usize) -> (Vec<u8>, ProxyUpdate) {
+        let mut data = vec![0; len];
+        let mut read = 0;
+        loop {
+            read += peer.read(&mut data[read..]).unwrap();
+            let update = proxy.process_event(EventSet::OUT);
+            if proxy.tx_queue.is_empty() {
+                peer.read_exact(&mut data[read..]).unwrap();
+                return (data, update);
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_peer_that_stops_reading_does_not_block() {
+        let mem = memory();
+        let (mut proxy, mut peer, _ring, _rxq) = connected(&mem);
+        let data = pattern(4 * 1024 * 1024);
+
+        let polled = stream(&mem, &mut proxy, &data);
+        assert_eq!(polled, EventSet::IN | EventSet::OUT);
+        assert!(!proxy.tx_queue.is_empty());
+        assert_eq!(proxy.tx_cnt.0 as usize + proxy.tx_queue.len(), data.len());
+
+        let (received, update) = drain(&mut proxy, &mut peer, data.len());
+        assert!(received == data);
+        assert_eq!(update.polling.unwrap().2, EventSet::IN);
+        assert_eq!(proxy.tx_cnt.0 as usize, data.len());
+    }
+
+    #[test]
+    fn queued_data_reaches_the_host_after_the_guest_closed() {
+        let mem = memory();
+        let (mut proxy, mut peer, _ring, _rxq) = connected(&mem);
+        let data = pattern(4 * 1024 * 1024);
+        stream(&mem, &mut proxy, &data);
+
+        let update = with_packet(&mem, SHUTDOWN_MASK, &[], |pkt| proxy.shutdown(pkt));
+        assert_eq!(update.polling.unwrap().2, EventSet::OUT);
+        assert!(matches!(update.remove_proxy, ProxyRemoval::Keep));
+        // The guest gives up waiting for the answer to its shutdown.
+        assert!(matches!(proxy.release().remove_proxy, ProxyRemoval::Keep));
+
+        let (received, update) = drain(&mut proxy, &mut peer, data.len());
+        assert!(received == data);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(proxy.status(), ProxyStatus::Closed);
+        assert_eq!(update.polling.unwrap().2, EventSet::empty());
+        assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
+    }
+
+    #[test]
+    fn a_guest_that_ignores_its_send_credit_is_reset() {
+        let mem = memory();
+        let (mut proxy, _peer, _ring, _rxq) = connected(&mem);
+        proxy.peer_buf_alloc = u32::MAX;
+
+        stream(
+            &mem,
+            &mut proxy,
+            &vec![0; defs::CONN_TX_BUF_SIZE + 4 * 1024 * 1024],
+        );
+        assert_eq!(proxy.status(), ProxyStatus::Closed);
+        assert!(proxy.tx_queue.is_empty());
+        assert_eq!(received(&mem, 0).0, uapi::VSOCK_OP_RST);
     }
 }
