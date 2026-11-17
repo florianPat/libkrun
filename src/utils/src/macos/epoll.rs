@@ -214,13 +214,13 @@ impl Epoll {
                     kevs.push(Kevent::new(
                         fd as usize,
                         libc::EVFILT_READ,
-                        libc::EV_DELETE,
+                        libc::EV_DELETE | libc::EV_RECEIPT,
                         event.u64,
                     ));
                     kevs.push(Kevent::new(
                         fd as usize,
                         libc::EVFILT_WRITE,
-                        libc::EV_DELETE,
+                        libc::EV_DELETE | libc::EV_RECEIPT,
                         event.u64,
                     ));
                 } else {
@@ -229,7 +229,7 @@ impl Epoll {
                         kevs.push(Kevent::new(
                             fd as usize,
                             libc::EVFILT_READ,
-                            libc::EV_DELETE,
+                            libc::EV_DELETE | libc::EV_RECEIPT,
                             event.u64,
                         ));
                     }
@@ -238,18 +238,21 @@ impl Epoll {
                         kevs.push(Kevent::new(
                             fd as usize,
                             libc::EVFILT_WRITE,
-                            libc::EV_DELETE,
+                            libc::EV_DELETE | libc::EV_RECEIPT,
                             event.u64,
                         ));
                     }
                 }
+                // Without EV_RECEIPT, a filter that is not registered makes kevent() skip the
+                // rest of the changelist.
+                let mut receipts = vec![Kevent::default(); kevs.len()];
                 let _ = unsafe {
                     libc::kevent(
                         self.queue,
                         kevs.as_ptr() as *const libc::kevent,
                         kevs.len() as i32,
-                        ptr::null_mut(),
-                        0,
+                        receipts.as_mut_ptr() as *mut libc::kevent,
+                        receipts.len() as i32,
                         ptr::null(),
                     )
                 };
@@ -449,5 +452,26 @@ mod tests {
         assert_eq!(ev_count, 1);
         assert_eq!(ready_events[0].data(), event_fd_1.as_raw_fd() as u64);
         assert_eq!(ready_events[0].events(), EventSet::IN.bits());
+    }
+
+    #[test]
+    fn test_delete_all_removes_write_without_read() {
+        let epoll = Epoll::new().unwrap();
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = a.as_raw_fd();
+        epoll
+            .ctl(
+                ControlOperation::Add,
+                fd,
+                &EpollEvent::new(EventSet::OUT, 7),
+            )
+            .unwrap();
+        let mut ready_events = [EpollEvent::default(); 8];
+        assert_eq!(epoll.wait(8, 250, &mut ready_events[..]).unwrap(), 1);
+
+        epoll
+            .ctl(ControlOperation::Delete, fd, &EpollEvent::default())
+            .unwrap();
+        assert_eq!(epoll.wait(8, 250, &mut ready_events[..]).unwrap(), 0);
     }
 }
