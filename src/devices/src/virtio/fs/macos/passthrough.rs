@@ -3316,6 +3316,7 @@ mod tests {
         gid: 0,
         pid: 0,
     };
+    const LINUX_ARM64_O_DIRECT: i32 = 1 << 16;
 
     fn always_cached_share(name: &str, files: &[&str]) -> PassthroughFs {
         let dir = std::env::temp_dir().join(format!("libkrun-{}-{name}", std::process::id()));
@@ -3931,9 +3932,14 @@ mod tests {
         let inode = share.inode("flags");
 
         let plain = share.open(inode, libc::O_RDONLY);
-        let nonblocking = share.open(inode, libc::O_RDONLY | bindings::LINUX_O_NONBLOCK);
-
-        assert_eq!(share.fd(plain), share.fd(nonblocking));
+        for flags in [
+            bindings::LINUX_O_NONBLOCK,
+            bindings::LINUX_O_SYNC,
+            LINUX_ARM64_O_DIRECT,
+        ] {
+            let handle = share.open(inode, libc::O_RDONLY | flags);
+            assert_eq!(share.fd(plain), share.fd(handle), "flags {flags:#x}");
+        }
     }
 
     #[test]
