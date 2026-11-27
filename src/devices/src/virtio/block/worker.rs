@@ -307,7 +307,7 @@ impl BlockWorker {
                     Err(RequestError::InvalidDataLength)
                 } else {
                     writer
-                        .write_from_at(&self.disk, data_len, request_header.sector * 512)
+                        .write_from_at(&self.disk, data_len, sector_offset(request_header.sector)?)
                         .map_err(RequestError::WritingToDescriptor)
                 }
             }
@@ -316,7 +316,7 @@ impl BlockWorker {
                 if !data_len.is_multiple_of(512) {
                     Err(RequestError::InvalidDataLength)
                 } else {
-                    let offset = request_header.sector * 512;
+                    let offset = sector_offset(request_header.sector)?;
                     let n = reader
                         .read_to_at(&self.disk, data_len, offset)
                         .map_err(RequestError::ReadingFromDescriptor)?;
@@ -356,7 +356,7 @@ impl BlockWorker {
                     .lock()
                     .unwrap()
                     .discard_to_any(
-                        discard_write_data.sector * 512,
+                        sector_offset(discard_write_data.sector)?,
                         discard_write_data.num_sectors as u64 * 512,
                     )
                     .map_err(RequestError::Discarding)?;
@@ -373,7 +373,7 @@ impl BlockWorker {
                         .lock()
                         .unwrap()
                         .discard_to_zero(
-                            discard_write_data.sector * 512,
+                            sector_offset(discard_write_data.sector)?,
                             discard_write_data.num_sectors as u64 * 512,
                         )
                         .map_err(RequestError::DiscardingToZero)?;
@@ -383,7 +383,7 @@ impl BlockWorker {
                         .lock()
                         .unwrap()
                         .write_zeroes(
-                            discard_write_data.sector * 512,
+                            sector_offset(discard_write_data.sector)?,
                             discard_write_data.num_sectors as u64 * 512,
                         )
                         .map_err(RequestError::WritingZeroes)?;
@@ -395,9 +395,25 @@ impl BlockWorker {
     }
 }
 
+fn sector_offset(sector: u64) -> result::Result<u64, RequestError> {
+    sector
+        .checked_mul(512)
+        .ok_or(RequestError::InvalidDataLength)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sector_offset_overflow_is_rejected() {
+        assert!(matches!(sector_offset((1 << 55) - 1), Ok(o) if o == u64::MAX - 511));
+        // 2^55 * 512 wraps to 0.
+        assert!(matches!(
+            sector_offset(1 << 55),
+            Err(RequestError::InvalidDataLength)
+        ));
+    }
 
     #[test]
     fn readahead_follows_a_stream_between_random_writes() {
