@@ -4,6 +4,7 @@ const LINUX_ESRCH: i32 = 3;
 const LINUX_EINTR: i32 = 4;
 const LINUX_EIO: i32 = 5;
 const LINUX_ENXIO: i32 = 6;
+const LINUX_E2BIG: i32 = 7;
 const LINUX_ENOEXEC: i32 = 8;
 const LINUX_EBADF: i32 = 9;
 const LINUX_ECHILD: i32 = 10;
@@ -99,6 +100,7 @@ pub fn linux_errno_raw(errno: i32) -> i32 {
         libc::EINTR => LINUX_EINTR,
         libc::EIO => LINUX_EIO,
         libc::ENXIO => LINUX_ENXIO,
+        libc::E2BIG => LINUX_E2BIG,
         libc::ENOEXEC => LINUX_ENOEXEC,
         libc::EBADF => LINUX_EBADF,
         libc::ECHILD => LINUX_ECHILD,
@@ -125,6 +127,7 @@ pub fn linux_errno_raw(errno: i32) -> i32 {
         libc::EMLINK => LINUX_EMLINK,
         libc::EPIPE => LINUX_EPIPE,
         libc::EDOM => LINUX_EDOM,
+        libc::ERANGE => LINUX_ERANGE,
         libc::EAGAIN => LINUX_EAGAIN,
         libc::EINPROGRESS => LINUX_EINPROGRESS,
         libc::EALREADY => LINUX_EALREADY,
@@ -219,4 +222,15 @@ pub fn enodata() -> io::Error {
 }
 pub fn enxio() -> io::Error {
     io::Error::from_raw_os_error(LINUX_ENXIO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_errors_keep_their_linux_value() {
+        assert_eq!(linux_errno_raw(libc::E2BIG), LINUX_E2BIG);
+        assert_eq!(linux_errno_raw(libc::ERANGE), LINUX_ERANGE);
+    }
 }
