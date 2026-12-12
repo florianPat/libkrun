@@ -695,7 +695,8 @@ impl PassthroughFs {
                 if flags & (libc::O_DIRECTORY as u32) == 0 {
                     opts |= OpenOptions::KEEP_CACHE;
                 } else {
-                    opts |= OpenOptions::CACHE_DIR;
+                    // The guest drops a directory's cached entries on every opendir without KEEP_CACHE.
+                    opts |= OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE;
                 }
             }
             _ => {}
