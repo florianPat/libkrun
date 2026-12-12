@@ -24,7 +24,7 @@ use utils::worker_message::WorkerMessage;
 
 use crate::virtio::fs::filesystem::SecContext;
 
-use super::super::super::linux_errno::{linux_error, LINUX_ERANGE};
+use super::super::super::linux_errno::{enosys, linux_error, LINUX_ERANGE};
 use super::super::bindings;
 use super::super::filesystem::{
     Context, DirEntry, Entry, ExportTable, Extensions, FileSystem, FsOptions, GetxattrReply,
@@ -650,6 +650,9 @@ pub struct PassthroughFs {
     handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
     next_handle: AtomicU64,
 
+    // Listings for readdir without an open handle, once the guest stopped sending OPENDIR.
+    dir_snapshots: Mutex<HashMap<Inode, Arc<Mutex<DirStream>>>>,
+
     map_windows: Mutex<HashMap<u64, u64>>,
 
     // Whether writeback caching is enabled for this directory. This will only be true when
@@ -683,6 +686,8 @@ impl PassthroughFs {
 
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+
+            dir_snapshots: Mutex::new(HashMap::new()),
 
             map_windows: Mutex::new(HashMap::new()),
 
@@ -785,14 +790,18 @@ impl PassthroughFs {
         inode: Inode,
         handle: Handle,
         size: u32,
-        mut offset: u64,
-        mut add_entry: F,
+        offset: u64,
+        add_entry: F,
     ) -> io::Result<()>
     where
         F: FnMut(DirEntry) -> io::Result<usize>,
     {
         if size == 0 {
             return Ok(());
+        }
+
+        if handle == 0 {
+            return self.do_readdir_without_handle(inode, offset, add_entry);
         }
 
         let data = self
@@ -830,27 +839,52 @@ impl PassthroughFs {
             ds.ready = true;
         }
 
-        while let Some(entry) = ds.get_entry(offset) {
-            offset += 1;
+        emit_dir_entries(&ds, offset, add_entry);
+        Ok(())
+    }
 
-            let name = entry.name;
-            match add_entry(entry) {
-                Ok(size) => {
-                    if size == 0 {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        "virtio-fs: error adding entry {}: {:?}",
-                        String::from_utf8_lossy(name),
-                        e
-                    );
-                    break;
-                }
+    // The guest reads a listing from offset 0 to its end; a read at offset 0 takes a new snapshot.
+    fn do_readdir_without_handle<F>(
+        &self,
+        inode: Inode,
+        offset: u64,
+        add_entry: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(DirEntry) -> io::Result<usize>,
+    {
+        let snapshot = {
+            let mut snapshots = self.dir_snapshots.lock().unwrap();
+            if offset == 0 {
+                snapshots.remove(&inode);
             }
+            snapshots
+                .entry(inode)
+                .or_insert_with(|| Arc::new(Mutex::new(DirStream::new())))
+                .clone()
+        };
+
+        let mut ds = snapshot.lock().unwrap();
+        if !ds.ready {
+            let dir = self.open_inode(inode, libc::O_RDONLY)?;
+            if let Err(e) = ds.fill_from_fd(dir.as_raw_fd()) {
+                if ds.entries.is_empty() {
+                    return Err(e);
+                }
+                warn!("virtio-fs: error in readdir {}: {:?}", inode, e);
+            }
+            ds.ready = true;
         }
 
+        if emit_dir_entries(&ds, offset, add_entry) {
+            let mut snapshots = self.dir_snapshots.lock().unwrap();
+            if snapshots
+                .get(&inode)
+                .is_some_and(|s| Arc::ptr_eq(s, &snapshot))
+            {
+                snapshots.remove(&inode);
+            }
+        }
         Ok(())
     }
 
@@ -1148,6 +1182,31 @@ impl PassthroughFs {
 
         mflags
     }
+}
+
+// Returns whether the end of the listing was reached.
+fn emit_dir_entries<F>(ds: &DirStream, mut offset: u64, mut add_entry: F) -> bool
+where
+    F: FnMut(DirEntry) -> io::Result<usize>,
+{
+    while let Some(entry) = ds.get_entry(offset) {
+        offset += 1;
+
+        let name = entry.name;
+        match add_entry(entry) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(e) => {
+                warn!(
+                    "virtio-fs: error adding entry {}: {:?}",
+                    String::from_utf8_lossy(name),
+                    e
+                );
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn open_options(cache_policy: &CachePolicy, directory: bool) -> OpenOptions {
@@ -1513,6 +1572,11 @@ impl FileSystem for PassthroughFs {
         inode: Inode,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
+        // Without OPENDIR the guest caches listings as with Always, and skips OPENDIR and
+        // RELEASEDIR round trips from then on.
+        if matches!(self.cfg.cache_policy, CachePolicy::Always) {
+            return Err(enosys());
+        }
         self.do_open(&ctx, inode, false, flags, true)
     }
 
@@ -1844,7 +1908,7 @@ impl FileSystem for PassthroughFs {
         valid: SetattrValid,
     ) -> io::Result<(bindings::stat64, Duration)> {
         // If we have a handle then use it otherwise get a new fd from the inode.
-        let ihandle = if let Some(handle) = handle {
+        let ihandle = if let Some(handle) = handle.filter(|h| *h != 0) {
             let hd = self
                 .handles
                 .read()
@@ -2301,6 +2365,13 @@ impl FileSystem for PassthroughFs {
         datasync: bool,
         handle: Handle,
     ) -> io::Result<()> {
+        if handle == 0 {
+            let dir = self.open_inode(inode, libc::O_RDONLY)?;
+            return match unsafe { libc::fsync(dir.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(linux_error(io::Error::last_os_error())),
+            };
+        }
         self.fsync(ctx, inode, datasync, handle)
     }
 
@@ -2861,6 +2932,72 @@ impl FileSystem for PassthroughFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtio::fs::fuse;
+
+    const CTX: Context = Context {
+        uid: 0,
+        gid: 0,
+        pid: 0,
+    };
+
+    fn always_cached_share(name: &str, files: &[&str]) -> PassthroughFs {
+        let dir = std::env::temp_dir().join(format!("libkrun-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in files {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let cfg = Config {
+            root_dir: dir.to_str().unwrap().to_string(),
+            cache_policy: CachePolicy::Always,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        fs
+    }
+
+    // Reads the root listing without a handle, at most `per_call` entries per READDIR.
+    fn list_without_handle(fs: &PassthroughFs, per_call: usize) -> Vec<String> {
+        let mut names = Vec::new();
+        loop {
+            let before = names.len();
+            fs.readdir(CTX, fuse::ROOT_ID, 0, 4096, before as u64, |e| {
+                if names.len() - before == per_call {
+                    return Ok(0);
+                }
+                names.push(String::from_utf8_lossy(e.name).into_owned());
+                Ok(1)
+            })
+            .unwrap();
+            if names.len() == before {
+                names.sort();
+                return names;
+            }
+        }
+    }
+
+    #[test]
+    fn opendir_is_not_implemented_when_always_cached() {
+        let fs = always_cached_share("opendir", &[]);
+        let err = fs.opendir(CTX, fuse::ROOT_ID, 0).unwrap_err();
+        assert_eq!(err.raw_os_error(), enosys().raw_os_error());
+    }
+
+    #[test]
+    fn readdir_without_handle_lists_across_calls_and_drops_the_snapshot() {
+        let fs = always_cached_share("readdir", &["a", "b", "c", "d", "e"]);
+        assert_eq!(list_without_handle(&fs, 2), ["a", "b", "c", "d", "e"]);
+        assert!(fs.dir_snapshots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn readdir_without_handle_sees_new_files_from_offset_zero() {
+        let fs = always_cached_share("rewind", &["a"]);
+        assert_eq!(list_without_handle(&fs, 10), ["a"]);
+        std::fs::write(Path::new(&fs.cfg.root_dir).join("b"), b"").unwrap();
+        assert_eq!(list_without_handle(&fs, 10), ["a", "b"]);
+    }
 
     #[test]
     fn open_options_tell_files_from_directories() {
