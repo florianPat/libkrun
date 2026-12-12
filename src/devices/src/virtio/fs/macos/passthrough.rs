@@ -1153,7 +1153,8 @@ impl PassthroughFs {
 fn open_options(cache_policy: &CachePolicy, directory: bool) -> OpenOptions {
     match cache_policy {
         CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
-        CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
+        // Linux drops a directory's cached entries on every opendir without KEEP_CACHE.
+        CachePolicy::Always if directory => OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
         CachePolicy::Always => OpenOptions::KEEP_CACHE,
         _ => OpenOptions::empty(),
     }
@@ -2877,7 +2878,7 @@ mod tests {
             (
                 CachePolicy::Always,
                 OpenOptions::KEEP_CACHE,
-                OpenOptions::CACHE_DIR,
+                OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
             ),
         ] {
             assert_eq!(open_options(&policy, false), file, "{policy:?} file");
