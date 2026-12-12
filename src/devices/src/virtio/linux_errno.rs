@@ -208,6 +208,9 @@ pub fn eisdir() -> io::Error {
 pub fn exdev() -> io::Error {
     io::Error::from_raw_os_error(LINUX_EXDEV)
 }
+pub fn estale() -> io::Error {
+    io::Error::from_raw_os_error(LINUX_ESTALE)
+}
 pub fn enosys() -> io::Error {
     io::Error::from_raw_os_error(LINUX_ENOSYS)
 }
