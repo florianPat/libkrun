@@ -84,10 +84,32 @@ impl Fs {
             Duration::from_secs(5)
         };
 
+        // lab: KRUN_FS_* environment knobs for benchmarking, not meant for upstream.
+        let env_ms = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_millis)
+        };
+        let attr_timeout = env_ms("KRUN_FS_ATTR_TIMEOUT_MS").unwrap_or(attr_timeout);
+        let entry_timeout = env_ms("KRUN_FS_ENTRY_TIMEOUT_MS").unwrap_or(Duration::from_secs(5));
+        let cache_policy = match std::env::var("KRUN_FS_CACHE").as_deref() {
+            Ok("never") => passthrough::CachePolicy::Never,
+            Ok("always") => passthrough::CachePolicy::Always,
+            _ => passthrough::CachePolicy::Auto,
+        };
+        let writeback = std::env::var("KRUN_FS_WRITEBACK").as_deref() == Ok("1");
+        log::warn!(
+            "lab virtio-fs knobs: entry={entry_timeout:?} attr={attr_timeout:?} cache={cache_policy:?} writeback={writeback}"
+        );
+
         let fs_cfg = shared_dir.map(|root_dir| passthrough::Config {
             root_dir,
             semantics,
             attr_timeout,
+            entry_timeout,
+            cache_policy,
+            writeback,
             ..Default::default()
         });
 
