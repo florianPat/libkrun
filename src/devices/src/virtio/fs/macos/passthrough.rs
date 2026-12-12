@@ -899,9 +899,10 @@ impl PassthroughFs {
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));
 
+        let read_only = flags & libc::O_ACCMODE == libc::O_RDONLY;
         Ok((
             Some(handle),
-            open_options(&self.cfg.cache_policy, directory),
+            open_options(&self.cfg.cache_policy, directory, read_only),
         ))
     }
 
@@ -1150,13 +1151,20 @@ impl PassthroughFs {
     }
 }
 
-fn open_options(cache_policy: &CachePolicy, directory: bool) -> OpenOptions {
-    match cache_policy {
+fn open_options(cache_policy: &CachePolicy, directory: bool, read_only: bool) -> OpenOptions {
+    let caching = match cache_policy {
         CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
         // Linux drops a directory's cached entries on every opendir without KEEP_CACHE.
         CachePolicy::Always if directory => OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
         CachePolicy::Always => OpenOptions::KEEP_CACHE,
         _ => OpenOptions::empty(),
+    };
+    // FLUSH only dup()s and close()s the host fd: for a read-only file that reports nothing,
+    // and this server holds no host locks that the close could drop.
+    if read_only && !directory {
+        caching | OpenOptions::NOFLUSH
+    } else {
+        caching
     }
 }
 
@@ -2881,12 +2889,21 @@ mod tests {
                 OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
             ),
         ] {
-            assert_eq!(open_options(&policy, false), file, "{policy:?} file");
+            assert_eq!(open_options(&policy, false, false), file, "{policy:?} file");
             assert_eq!(
-                open_options(&policy, true),
+                open_options(&policy, true, true),
                 directory,
                 "{policy:?} directory"
             );
+        }
+    }
+
+    #[test]
+    fn open_options_skip_flush_only_for_read_only_files() {
+        for policy in [CachePolicy::Never, CachePolicy::Auto, CachePolicy::Always] {
+            assert!(open_options(&policy, false, true).contains(OpenOptions::NOFLUSH));
+            assert!(!open_options(&policy, false, false).contains(OpenOptions::NOFLUSH));
+            assert!(!open_options(&policy, true, true).contains(OpenOptions::NOFLUSH));
         }
     }
 }
