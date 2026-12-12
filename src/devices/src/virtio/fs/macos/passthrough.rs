@@ -860,6 +860,7 @@ impl PassthroughFs {
         inode: Inode,
         kill_priv: bool,
         flags: u32,
+        directory: bool,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let flags = self.parse_open_flags(flags as i32);
 
@@ -898,21 +899,10 @@ impl PassthroughFs {
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));
 
-        let mut opts = OpenOptions::empty();
-        match self.cfg.cache_policy {
-            // We only set the direct I/O option on files.
-            CachePolicy::Never => opts.set(OpenOptions::DIRECT_IO, flags & libc::O_DIRECTORY == 0),
-            CachePolicy::Always => {
-                if flags & libc::O_DIRECTORY == 0 {
-                    opts |= OpenOptions::KEEP_CACHE;
-                } else {
-                    opts |= OpenOptions::CACHE_DIR;
-                }
-            }
-            _ => {}
-        };
-
-        Ok((Some(handle), opts))
+        Ok((
+            Some(handle),
+            open_options(&self.cfg.cache_policy, directory),
+        ))
     }
 
     fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
@@ -1157,6 +1147,15 @@ impl PassthroughFs {
         }
 
         mflags
+    }
+}
+
+fn open_options(cache_policy: &CachePolicy, directory: bool) -> OpenOptions {
+    match cache_policy {
+        CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
+        CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
+        CachePolicy::Always => OpenOptions::KEEP_CACHE,
+        _ => OpenOptions::empty(),
     }
 }
 
@@ -1513,7 +1512,7 @@ impl FileSystem for PassthroughFs {
         inode: Inode,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(&ctx, inode, false, flags | libc::O_DIRECTORY as u32)
+        self.do_open(&ctx, inode, false, flags, true)
     }
 
     fn releasedir(
@@ -1633,7 +1632,7 @@ impl FileSystem for PassthroughFs {
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(&ctx, inode, kill_priv, flags)
+        self.do_open(&ctx, inode, kill_priv, flags, false)
     }
 
     fn release(
@@ -2855,5 +2854,38 @@ impl FileSystem for PassthroughFs {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_options_tell_files_from_directories() {
+        for (policy, file, directory) in [
+            (
+                CachePolicy::Never,
+                OpenOptions::DIRECT_IO,
+                OpenOptions::empty(),
+            ),
+            (
+                CachePolicy::Auto,
+                OpenOptions::empty(),
+                OpenOptions::empty(),
+            ),
+            (
+                CachePolicy::Always,
+                OpenOptions::KEEP_CACHE,
+                OpenOptions::CACHE_DIR,
+            ),
+        ] {
+            assert_eq!(open_options(&policy, false), file, "{policy:?} file");
+            assert_eq!(
+                open_options(&policy, true),
+                directory,
+                "{policy:?} directory"
+            );
+        }
     }
 }
