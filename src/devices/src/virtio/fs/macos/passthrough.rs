@@ -24,7 +24,7 @@ use utils::worker_message::WorkerMessage;
 
 use crate::virtio::fs::filesystem::SecContext;
 
-use super::super::super::linux_errno::{enosys, linux_error, LINUX_ERANGE};
+use super::super::super::linux_errno::{enosys, estale, linux_error, LINUX_ERANGE};
 use super::super::bindings;
 use super::super::filesystem::{
     Context, DirEntry, Entry, ExportTable, Extensions, FileSystem, FsOptions, GetxattrReply,
@@ -721,6 +721,28 @@ impl PassthroughFs {
         Ok(InodeHandle::Path(cstr))
     }
 
+    // A volfs path stops resolving once its inode loses its last link on the host, for example
+    // when a directory is replaced. ESTALE makes the guest look the path up again instead of
+    // failing with ENOENT until its cached entry expires.
+    fn stale_if_unlinked(&self, inode: Inode, err: io::Error) -> io::Error {
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            return err;
+        }
+        match self.inode_to_handle(inode, true) {
+            Ok(InodeHandle::Path(path)) => {
+                let mut st = MaybeUninit::<libc::stat>::uninit();
+                if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } < 0
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+                {
+                    estale()
+                } else {
+                    err
+                }
+            }
+            _ => err,
+        }
+    }
+
     fn name_to_path(&self, parent: Inode, name: &CStr) -> io::Result<CString> {
         debug!(
             "name_to_path: parent={} name={}",
@@ -778,7 +800,7 @@ impl PassthroughFs {
             InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
         };
         if fd < 0 {
-            return Err(linux_error(io::Error::last_os_error()));
+            return Err(self.stale_if_unlinked(inode, linux_error(io::Error::last_os_error())));
         }
 
         // Safe because we just opened this fd.
@@ -958,7 +980,8 @@ impl PassthroughFs {
     fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
         let ihandle = self.inode_to_handle(inode, true)?;
         let st = match ihandle {
-            InodeHandle::Path(c_path) => lstat(ctx, self.cfg.semantics, &c_path, false)?,
+            InodeHandle::Path(c_path) => lstat(ctx, self.cfg.semantics, &c_path, false)
+                .map_err(|e| self.stale_if_unlinked(inode, e))?,
             InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
         };
 
@@ -1500,7 +1523,8 @@ impl FileSystem for PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let c_path = self.name_to_path(parent, name)?;
-        let st = lstat(&ctx, self.cfg.semantics, &c_path, false)?;
+        let st = lstat(&ctx, self.cfg.semantics, &c_path, false)
+            .map_err(|e| self.stale_if_unlinked(parent, e))?;
 
         debug!(
             "lookup: inode={} path={}",
@@ -3042,5 +3066,35 @@ mod tests {
             assert!(!open_options(&policy, false, false).contains(OpenOptions::NOFLUSH));
             assert!(!open_options(&policy, true, true).contains(OpenOptions::NOFLUSH));
         }
+    }
+
+    #[test]
+    fn replaced_directory_is_stale_not_missing() {
+        let dir = std::env::temp_dir().join(format!("libkrun-{}-stale", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let cfg = Config {
+            root_dir: dir.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let name = |n: &str| CString::new(n).unwrap();
+
+        let d = fs.lookup(CTX, fuse::ROOT_ID, &name("d")).unwrap().inode;
+        std::fs::remove_dir(dir.join("d")).unwrap();
+        std::fs::create_dir(dir.join("d")).unwrap();
+
+        let errno = |r: io::Result<()>| r.unwrap_err().raw_os_error();
+        let stale = estale().raw_os_error();
+        assert_eq!(errno(fs.getattr(CTX, d, None).map(|_| ())), stale);
+        assert_eq!(errno(fs.lookup(CTX, d, &name("x")).map(|_| ())), stale);
+        assert_eq!(
+            errno(fs.lookup(CTX, fuse::ROOT_ID, &name("x")).map(|_| ())),
+            Some(libc::ENOENT)
+        );
+        assert!(fs.lookup(CTX, fuse::ROOT_ID, &name("d")).unwrap().inode != d);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
