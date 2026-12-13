@@ -720,6 +720,7 @@ pub enum NotifyOpcode {
     Retrieve = 5,
     Delete = 6,
     CodeMax = 7,
+    IncEpoch = 8,
 }
 
 #[repr(C)]
