@@ -99,8 +99,14 @@ impl Fs {
             _ => passthrough::CachePolicy::Auto,
         };
         let writeback = std::env::var("KRUN_FS_WRITEBACK").as_deref() == Ok("1");
+        let queues = std::env::var("KRUN_FS_QUEUES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1)
+            .clamp(1, defs::MAX_REQUEST_QUEUES as u32);
+        config.num_request_queues = queues;
         log::warn!(
-            "lab virtio-fs knobs: entry={entry_timeout:?} attr={attr_timeout:?} cache={cache_policy:?} writeback={writeback}"
+            "lab virtio-fs knobs: entry={entry_timeout:?} attr={attr_timeout:?} cache={cache_policy:?} writeback={writeback} queues={queues}"
         );
 
         let fs_cfg = shared_dir.map(|root_dir| passthrough::Config {
