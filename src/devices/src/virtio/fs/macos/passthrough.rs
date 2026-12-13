@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 use std::collections::btree_map;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -727,6 +727,16 @@ impl PassthroughFs {
             .unwrap()
             .get_alt(&altkey)
             .map(|d| d.inode)
+    }
+
+    /// The inodes the guest holds open, each once.
+    pub fn open_inodes(&self) -> BTreeSet<Inode> {
+        self.handles
+            .read()
+            .unwrap()
+            .values()
+            .map(|h| h.inode)
+            .collect()
     }
 
     fn inode_to_handle(&self, inode: Inode, supports_fd: bool) -> io::Result<InodeHandle> {
