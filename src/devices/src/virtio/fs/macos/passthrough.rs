@@ -154,21 +154,30 @@ impl DirStream {
 }
 
 // Opening a file on macOS costs more than ten times a dup(), so read-only opens reuse an fd kept
-// per inode until the guest forgets the inode or the cache is full.
-const RO_FD_CACHE_SIZE: usize = 4096;
+// per inode until the guest forgets the inode or the cache is full. A full scan of a source tree
+// (grep, an IDE indexer) cycles through tens of thousands of files.
+const RO_FD_CACHE_MAX: usize = 32768;
 
-#[derive(Default)]
 struct RoFdCache {
     fds: HashMap<Inode, File>,
     order: VecDeque<Inode>,
+    capacity: usize,
 }
 
 impl RoFdCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            fds: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
     fn insert(&mut self, inode: Inode, file: File) {
-        if self.fds.contains_key(&inode) {
+        if self.capacity == 0 || self.fds.contains_key(&inode) {
             return;
         }
-        while self.fds.len() >= RO_FD_CACHE_SIZE {
+        while self.fds.len() >= self.capacity {
             match self.order.pop_front() {
                 Some(old) => {
                     self.fds.remove(&old);
@@ -176,7 +185,7 @@ impl RoFdCache {
                 None => break,
             }
         }
-        if self.order.len() >= 2 * RO_FD_CACHE_SIZE {
+        if self.order.len() >= 2 * self.capacity {
             let fds = &self.fds;
             self.order.retain(|i| fds.contains_key(i));
         }
@@ -720,7 +729,7 @@ impl PassthroughFs {
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
 
-            ro_fds: Mutex::new(RoFdCache::default()),
+            ro_fds: Mutex::new(RoFdCache::new(ro_fd_cache_capacity())),
 
             map_windows: Mutex::new(HashMap::new()),
 
@@ -1214,6 +1223,41 @@ impl PassthroughFs {
 
         mflags
     }
+}
+
+// The cached fds must leave room for everything else in the process, whose fd limit is often
+// launchd's 256: raise it to what macOS allows, as virtiofsd does, and use a quarter of it.
+fn ro_fd_cache_capacity() -> usize {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let mut max_per_proc: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: getrlimit, sysctlbyname and setrlimit only write to the locals passed by pointer.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return 0;
+        }
+        if libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            &mut max_per_proc as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) == 0
+        {
+            let want = lim.rlim_max.min(max_per_proc as libc::rlim_t);
+            let raised = libc::rlimit {
+                rlim_cur: want,
+                rlim_max: lim.rlim_max,
+            };
+            if want > lim.rlim_cur && libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                lim.rlim_cur = want;
+            }
+        }
+    }
+    (lim.rlim_cur / 4).min(RO_FD_CACHE_MAX as libc::rlim_t) as usize
 }
 
 fn open_options(cache_policy: &CachePolicy, directory: bool) -> OpenOptions {
@@ -2992,13 +3036,25 @@ mod tests {
 
     #[test]
     fn ro_fd_cache_evicts_the_oldest_entry_when_full() {
-        let mut cache = RoFdCache::default();
-        for inode in 0..=RO_FD_CACHE_SIZE as Inode {
+        let mut cache = RoFdCache::new(16);
+        for inode in 0..=16 {
             cache.insert(inode, File::open("/dev/null").unwrap());
         }
-        assert_eq!(cache.fds.len(), RO_FD_CACHE_SIZE);
+        assert_eq!(cache.fds.len(), 16);
         assert!(!cache.fds.contains_key(&0));
-        assert!(cache.fds.contains_key(&(RO_FD_CACHE_SIZE as Inode)));
+        assert!(cache.fds.contains_key(&16));
+    }
+
+    #[test]
+    fn ro_fd_cache_leaves_three_quarters_of_the_fd_limit() {
+        let capacity = ro_fd_cache_capacity();
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+        assert!(capacity > 0 && capacity <= RO_FD_CACHE_MAX);
+        assert!(capacity as libc::rlim_t <= lim.rlim_cur / 4);
     }
 
     #[test]
