@@ -5,10 +5,13 @@
 //! whoever connects to a Unix socket: krunkit's vsock bridge forwards a guest agent's connection
 //! there, and the agent hands each message to the guest's virtio-fs connection. Changes the guest
 //! makes through this process are not reported back (`IgnoreSelf`).
+//!
+//! Long attribute and entry timeouts are only safe while an agent is connected, so the file system
+//! caps them at one second whenever none is.
 
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::mem::size_of;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -93,13 +96,12 @@ pub fn start(server: Arc<FsServer>, root: &str, socket: &str) -> std::io::Result
         guest: Mutex::new(None),
     }));
 
+    if let Some(fs) = notifier.server.passthrough() {
+        fs.set_notified(false);
+    }
     thread::Builder::new()
         .name("fs notify".into())
-        .spawn(move || {
-            for stream in listener.incoming().flatten() {
-                *notifier.guest.lock().unwrap() = Some(stream);
-            }
-        })?;
+        .spawn(move || serve_agents(listener, |agent| notifier.connected(agent)))?;
 
     let root = CString::new(root).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let context = StreamContext {
@@ -131,6 +133,45 @@ pub fn start(server: Arc<FsServer>, root: &str, socket: &str) -> std::io::Result
         }
     }
     Ok(())
+}
+
+impl Notifier {
+    fn connected(&self, agent: Option<UnixStream>) {
+        let Some(fs) = self.server.passthrough() else {
+            return;
+        };
+        match agent {
+            Some(mut agent) => {
+                // Attributes cached before the agent (re)connected may have missed changes.
+                let all: Vec<u8> = fs
+                    .known_inodes()
+                    .into_iter()
+                    .flat_map(inval_inode)
+                    .collect();
+                let _ = agent.write_all(&all);
+                *self.guest.lock().unwrap() = Some(agent);
+                fs.set_notified(true);
+            }
+            None => {
+                fs.set_notified(false);
+                *self.guest.lock().unwrap() = None;
+            }
+        }
+    }
+}
+
+/// Hands each agent that connects to `connected`, one at a time, and `None` once it is gone.
+fn serve_agents(listener: UnixListener, connected: impl Fn(Option<UnixStream>)) {
+    for stream in listener.incoming().flatten() {
+        let Ok(writer) = stream.try_clone() else {
+            continue;
+        };
+        connected(Some(writer));
+        // The agent never writes, so a read only returns once it disconnects.
+        let mut byte = [0u8; 1];
+        while matches!((&stream).read(&mut byte), Ok(n) if n > 0) {}
+        connected(None);
+    }
 }
 
 extern "C" fn on_events(
@@ -272,6 +313,24 @@ mod tests {
         let out = changes(Path::new("/r/file"), 0x1000, known, Vec::new);
         assert_eq!(out, vec![inval_inode(3)]);
         assert!(changes(Path::new("/r/other"), 0x1000, known, Vec::new).is_empty());
+    }
+
+    #[test]
+    fn agents_are_reported_until_they_disconnect() {
+        let socket = std::env::temp_dir().join(format!("krun-notify-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || serve_agents(listener, move |a| tx.send(a.is_some()).unwrap()));
+        let timeout = std::time::Duration::from_secs(5);
+
+        let agent = UnixStream::connect(&socket).unwrap();
+        assert_eq!(rx.recv_timeout(timeout), Ok(true));
+        drop(agent);
+        assert_eq!(rx.recv_timeout(timeout), Ok(false));
+        let _agent = UnixStream::connect(&socket).unwrap();
+        assert_eq!(rx.recv_timeout(timeout), Ok(true));
+        let _ = std::fs::remove_file(&socket);
     }
 
     #[test]
