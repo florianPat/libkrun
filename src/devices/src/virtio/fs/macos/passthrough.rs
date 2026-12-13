@@ -735,6 +735,25 @@ impl PassthroughFs {
         })
     }
 
+    /// The inode the guest knows for a host path, if any.
+    pub fn known_inode(&self, path: &Path) -> Option<Inode> {
+        let st = std::fs::symlink_metadata(path).ok()?;
+        let altkey = InodeAltKey {
+            ino: st.ino(),
+            dev: st.dev() as i32,
+        };
+        self.inodes
+            .read()
+            .unwrap()
+            .get_alt(&altkey)
+            .map(|d| d.inode)
+    }
+
+    /// Every inode the guest knows.
+    pub fn known_inodes(&self) -> Vec<Inode> {
+        self.inodes.read().unwrap().keys().copied().collect()
+    }
+
     fn inode_to_handle(&self, inode: Inode, supports_fd: bool) -> io::Result<InodeHandle> {
         debug!("inode_to_handle: inode={inode}");
         let data = self

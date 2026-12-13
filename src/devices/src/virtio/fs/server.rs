@@ -71,6 +71,10 @@ pub struct Server<F: FileSystem + Sync> {
 }
 
 impl<F: FileSystem + Sync> Server<F> {
+    pub fn fs(&self) -> &F {
+        &self.fs
+    }
+
     pub fn new(fs: F) -> Server<F> {
         Server {
             fs,
