@@ -618,18 +618,26 @@ impl Vcpu {
         receiver: &Receiver<u32>,
         timeout: Option<Duration>,
     ) {
+        use devices::virtio::fs::profile as p;
+        use std::sync::atomic::Ordering::Relaxed;
         if self.vcpu_list.should_wait(hvf_vcpuid) {
+            let t0 = p::now_ns();
             if let Some(timeout) = timeout {
                 match receiver.recv_timeout(timeout) {
                     Ok(_) => {}
                     Err(e) => match e {
-                        RecvTimeoutError::Timeout => {}
+                        RecvTimeoutError::Timeout => {
+                            p::WFI_TIMEOUTS.fetch_add(1, Relaxed);
+                        }
                         RecvTimeoutError::Disconnected => panic!("WFE channel closed unexpectedly"),
                     },
                 }
             } else {
+                p::WFI_NO_TIMEOUT.fetch_add(1, Relaxed);
                 receiver.recv().unwrap();
             }
+            p::WFI_WAITS.fetch_add(1, Relaxed);
+            p::WFI_WAIT_NS.fetch_add(p::now_ns() - t0, Relaxed);
         }
     }
 

@@ -85,6 +85,7 @@ pub struct FsWorker {
     exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
     map_sender: Option<Sender<WorkerMessage>>,
+    stats: super::profile::Stats,
 }
 
 impl FsWorker {
@@ -139,6 +140,7 @@ impl FsWorker {
             exit_code,
             #[cfg(target_os = "macos")]
             map_sender,
+            stats: Default::default(),
         })
     }
 
@@ -208,6 +210,10 @@ impl FsWorker {
 
     fn handle_event(&mut self, queue_index: usize) {
         debug!("Fs: queue event: {queue_index}");
+        let profile = super::profile::enabled();
+        if profile {
+            self.stats.wake(super::profile::now_ns());
+        }
         if let Err(e) = self.queue_evts[queue_index].read() {
             error!("Failed to get queue event: {e:?}");
         }
@@ -226,11 +232,16 @@ impl FsWorker {
                 break;
             }
         }
+        if profile {
+            self.stats.maybe_print(super::profile::now_ns());
+        }
     }
 
     fn process_queue(&mut self, queue_index: usize) {
+        let profile = super::profile::enabled();
         let queue = &mut self.queues[queue_index];
         while let Some(head) = queue.pop(&self.mem) {
+            let t0 = if profile { super::profile::now_ns() } else { 0 };
             let reader = Reader::new(&self.mem, head.clone())
                 .map_err(FsError::QueueReader)
                 .unwrap();
@@ -254,12 +265,18 @@ impl FsWorker {
                 }
             };
 
+            let t1 = if profile { super::profile::now_ns() } else { 0 };
             if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
                 error!("failed to add used elements to the queue: {e:?}");
             }
 
             if queue.needs_notification(&self.mem).unwrap() {
                 self.interrupt.signal_used_queue();
+            }
+            if profile {
+                let t2 = super::profile::now_ns();
+                self.stats.served(t1 - t0);
+                self.stats.signaled(t2 - t1);
             }
         }
     }
