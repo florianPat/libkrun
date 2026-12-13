@@ -224,6 +224,7 @@ impl FsWorker {
                 .unwrap();
 
             self.process_queue(queue_index);
+            self.poll_queue(queue_index);
 
             if !self.queues[queue_index]
                 .enable_notification(&self.mem)
@@ -234,6 +235,28 @@ impl FsWorker {
         }
         if profile {
             self.stats.maybe_print(super::profile::now_ns());
+        }
+    }
+
+    // lab: KRUN_FS_POLL_US keeps the worker spinning on the avail ring after a request.
+    fn poll_queue(&mut self, queue_index: usize) {
+        static POLL: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+        let Some(poll) = *POLL.get_or_init(|| {
+            std::env::var("KRUN_FS_POLL_US")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map(std::time::Duration::from_micros)
+        }) else {
+            return;
+        };
+        let mut deadline = std::time::Instant::now() + poll;
+        while std::time::Instant::now() < deadline {
+            if self.queues[queue_index].is_empty(&self.mem) {
+                std::hint::spin_loop();
+                continue;
+            }
+            self.process_queue(queue_index);
+            deadline = std::time::Instant::now() + poll;
         }
     }
 

@@ -622,6 +622,24 @@ impl Vcpu {
         use std::sync::atomic::Ordering::Relaxed;
         if self.vcpu_list.should_wait(hvf_vcpuid) {
             let t0 = p::now_ns();
+            // lab: KRUN_HALT_POLL_US spins for an interrupt before the vCPU thread sleeps.
+            static HALT_POLL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let poll_ns = *HALT_POLL.get_or_init(|| {
+                std::env::var("KRUN_HALT_POLL_US")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    * 1000
+            });
+            let poll_end = t0 + timeout.map_or(poll_ns, |t| poll_ns.min(t.as_nanos() as u64));
+            while p::now_ns() < poll_end {
+                if receiver.try_recv().is_ok() {
+                    p::WFI_WAITS.fetch_add(1, Relaxed);
+                    p::WFI_WAIT_NS.fetch_add(p::now_ns() - t0, Relaxed);
+                    return;
+                }
+                std::hint::spin_loop();
+            }
             if let Some(timeout) = timeout {
                 match receiver.recv_timeout(timeout) {
                     Ok(_) => {}

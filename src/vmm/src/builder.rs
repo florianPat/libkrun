@@ -918,11 +918,16 @@ pub fn build_microvm(
         intc = {
             // If the system supports the in-kernel GIC, use it. Otherwise, fall back to the
             // userspace implementation.
-            let gic: IrqChipDevice =
-                match HvfGicV3::new(vm_resources.vm_config().vcpu_count.unwrap() as u64) {
-                    Ok(hvfgic) => IrqChipDevice::new(Box::new(hvfgic)),
-                    Err(_) => IrqChipDevice::new(Box::new(GicV3::new(vcpu_list.clone()))),
-                };
+            // lab: KRUN_GIC=user forces the userspace GICv3, so WFI exits reach the VMM.
+            let hvf_gic = if std::env::var("KRUN_GIC").as_deref() == Ok("user") {
+                Err(hvf::Error::VmCreate)
+            } else {
+                HvfGicV3::new(vm_resources.vm_config().vcpu_count.unwrap() as u64)
+            };
+            let gic: IrqChipDevice = match hvf_gic {
+                Ok(hvfgic) => IrqChipDevice::new(Box::new(hvfgic)),
+                Err(_) => IrqChipDevice::new(Box::new(GicV3::new(vcpu_list.clone()))),
+            };
             Arc::new(Mutex::new(gic))
         };
 
