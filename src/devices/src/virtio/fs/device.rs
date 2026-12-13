@@ -53,7 +53,7 @@ pub struct Fs {
     passthrough_cfg: Option<passthrough::Config>,
     read_only: bool,
     virtual_entries: Vec<VirtualDirEntry>,
-    worker_thread: Option<JoinHandle<()>>,
+    worker_threads: Vec<JoinHandle<()>>,
     worker_stopfd: EventFd,
     exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
@@ -103,7 +103,7 @@ impl Fs {
             passthrough_cfg: fs_cfg,
             read_only,
             virtual_entries,
-            worker_thread: None,
+            worker_threads: Vec::new(),
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
             exit_code,
             #[cfg(target_os = "macos")]
@@ -113,6 +113,11 @@ impl Fs {
 
     pub fn id(&self) -> &str {
         defs::FS_DEV_ID
+    }
+
+    /// Sets how many request queues the guest may use, each served by its own worker thread.
+    pub fn set_num_request_queues(&mut self, num: u32) {
+        self.config.num_request_queues = num.clamp(1, defs::MAX_REQUEST_QUEUES as u32);
     }
 
     pub fn set_shm_region(&mut self, shm_region: VirtioShmRegion) {
@@ -162,7 +167,7 @@ impl VirtioDevice for Fs {
     }
 
     fn queue_config(&self) -> &[QueueConfig] {
-        &defs::QUEUE_CONFIG
+        &defs::QUEUE_CONFIG[..1 + self.config.num_request_queues as usize]
     }
 
     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
@@ -193,39 +198,42 @@ impl VirtioDevice for Fs {
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
-        if self.worker_thread.is_some() {
-            panic!("virtio_fs: worker thread already exists");
+        if !self.worker_threads.is_empty() {
+            panic!("virtio_fs: worker threads already exist");
         }
 
-        // Extract queues and eventfds from DeviceQueues.
-        let mut worker_queues = Vec::with_capacity(queues.len());
-        let mut queue_evts = Vec::with_capacity(queues.len());
-        for dq in queues {
-            worker_queues.push(dq.queue);
-            queue_evts.push(dq.event);
-        }
-
-        let virtual_entries = self.virtual_entries.clone();
-        let worker = FsWorker::new(
-            worker_queues,
-            queue_evts,
-            interrupt.clone(),
-            mem.clone(),
-            self.allow_idmap,
-            self.shm_region.clone(),
+        let server = FsWorker::server(
             self.passthrough_cfg.clone(),
             self.read_only,
-            virtual_entries,
-            self.worker_stopfd.try_clone().unwrap(),
-            self.exit_code.clone(),
-            #[cfg(target_os = "macos")]
-            self.map_sender.clone(),
+            self.virtual_entries.clone(),
         )
         .map_err(|e| {
-            error!("virtio_fs: failed to create worker: {}", e);
+            error!("virtio_fs: failed to create server: {}", e);
             ActivateError::BadActivate
         })?;
-        self.worker_thread = Some(worker.run());
+
+        // The first worker serves the high priority queue and the first request queue, every
+        // further worker one more request queue.
+        let mut queues = queues.into_iter();
+        let first: Vec<DeviceQueue> = queues.by_ref().take(2).collect();
+        for group in std::iter::once(first).chain(queues.map(|q| vec![q])) {
+            let (worker_queues, queue_evts) =
+                group.into_iter().map(|dq| (dq.queue, dq.event)).unzip();
+            let worker = FsWorker::new(
+                worker_queues,
+                queue_evts,
+                interrupt.clone(),
+                mem.clone(),
+                self.allow_idmap,
+                self.shm_region.clone(),
+                server.clone(),
+                self.worker_stopfd.try_clone().unwrap(),
+                self.exit_code.clone(),
+                #[cfg(target_os = "macos")]
+                self.map_sender.clone(),
+            );
+            self.worker_threads.push(worker.run());
+        }
 
         self.device_state = DeviceState::Activated(mem, interrupt);
         Ok(())
@@ -240,11 +248,14 @@ impl VirtioDevice for Fs {
     }
 
     fn reset(&mut self) -> bool {
-        if let Some(worker) = self.worker_thread.take() {
+        if !self.worker_threads.is_empty() {
             let _ = self.worker_stopfd.write(1);
-            if let Err(e) = worker.join() {
-                error!("error waiting for worker thread: {e:?}");
+            for worker in self.worker_threads.drain(..) {
+                if let Err(e) = worker.join() {
+                    error!("error waiting for worker thread: {e:?}");
+                }
             }
+            let _ = self.worker_stopfd.read();
         }
         self.device_state = DeviceState::Inactive;
         true
