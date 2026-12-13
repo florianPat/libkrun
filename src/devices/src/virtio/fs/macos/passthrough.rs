@@ -5,10 +5,12 @@
 use std::collections::btree_map;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -148,6 +150,38 @@ impl DirStream {
 
         unsafe { libc::closedir(dir) };
         Ok(())
+    }
+}
+
+// Opening a file on macOS costs more than ten times a dup(), so read-only opens reuse an fd kept
+// per inode until the guest forgets the inode or the cache is full.
+const RO_FD_CACHE_SIZE: usize = 4096;
+
+#[derive(Default)]
+struct RoFdCache {
+    fds: HashMap<Inode, File>,
+    order: VecDeque<Inode>,
+}
+
+impl RoFdCache {
+    fn insert(&mut self, inode: Inode, file: File) {
+        if self.fds.contains_key(&inode) {
+            return;
+        }
+        while self.fds.len() >= RO_FD_CACHE_SIZE {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.fds.remove(&old);
+                }
+                None => break,
+            }
+        }
+        if self.order.len() >= 2 * RO_FD_CACHE_SIZE {
+            let fds = &self.fds;
+            self.order.retain(|i| fds.contains_key(i));
+        }
+        self.fds.insert(inode, file);
+        self.order.push_back(inode);
     }
 }
 
@@ -650,6 +684,8 @@ pub struct PassthroughFs {
     handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
     next_handle: AtomicU64,
 
+    ro_fds: Mutex<RoFdCache>,
+
     map_windows: Mutex<HashMap<u64, u64>>,
 
     // Whether writeback caching is enabled for this directory. This will only be true when
@@ -683,6 +719,8 @@ impl PassthroughFs {
 
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+
+            ro_fds: Mutex::new(RoFdCache::default()),
 
             map_windows: Mutex::new(HashMap::new()),
 
@@ -854,6 +892,28 @@ impl PassthroughFs {
         Ok(())
     }
 
+    fn open_inode_read_only(&self, inode: Inode, flags: i32) -> io::Result<File> {
+        {
+            let mut cache = self.ro_fds.lock().unwrap();
+            if let Some(file) = cache.fds.get(&inode) {
+                // Our fd keeps a file alive after the host removed or replaced it; then the guest
+                // must see it gone, as it would through open().
+                match file.metadata() {
+                    Ok(m) if m.nlink() > 0 => return file.try_clone().map_err(linux_error),
+                    _ => {
+                        cache.fds.remove(&inode);
+                    }
+                }
+            }
+        }
+
+        let file = self.open_inode(inode, flags)?;
+        if let Ok(dup) = file.try_clone() {
+            self.ro_fds.lock().unwrap().insert(inode, dup);
+        }
+        Ok(file)
+    }
+
     fn do_open(
         &self,
         ctx: &Context,
@@ -864,7 +924,13 @@ impl PassthroughFs {
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let flags = self.parse_open_flags(flags as i32);
 
-        let file = RwLock::new(self.open_inode(inode, flags)?);
+        let plain_read = flags & !(libc::O_CLOEXEC | libc::O_NOFOLLOW) == libc::O_RDONLY;
+        let file = if plain_read && !directory {
+            self.open_inode_read_only(inode, flags)?
+        } else {
+            self.open_inode(inode, flags)?
+        };
+        let file = RwLock::new(file);
 
         // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
         if (flags & libc::O_TRUNC) != 0 && kill_priv {
@@ -1496,14 +1562,20 @@ impl FileSystem for PassthroughFs {
     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
         let mut inodes = self.inodes.write().unwrap();
 
-        forget_one(&mut inodes, inode, count)
+        forget_one(&mut inodes, inode, count);
+        if inodes.get(&inode).is_none() {
+            self.ro_fds.lock().unwrap().fds.remove(&inode);
+        }
     }
 
     fn batch_forget(&self, _ctx: Context, requests: Vec<(Inode, u64)>) {
         let mut inodes = self.inodes.write().unwrap();
 
         for (inode, count) in requests {
-            forget_one(&mut inodes, inode, count)
+            forget_one(&mut inodes, inode, count);
+            if inodes.get(&inode).is_none() {
+                self.ro_fds.lock().unwrap().fds.remove(&inode);
+            }
         }
     }
 
@@ -2861,6 +2933,73 @@ impl FileSystem for PassthroughFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtio::fs::fuse;
+
+    const CTX: Context = Context {
+        uid: 0,
+        gid: 0,
+        pid: 0,
+    };
+
+    fn share(name: &str) -> (PassthroughFs, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("libkrun-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            root_dir: dir.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        (fs, dir)
+    }
+
+    fn open_handle_fd(fs: &PassthroughFs, inode: Inode, flags: i32) -> io::Result<RawFd> {
+        let (handle, _) = fs.open(CTX, inode, false, flags as u32)?;
+        let data = fs.handles.read().unwrap()[&handle.unwrap()].clone();
+        let fd = data.file.read().unwrap().as_raw_fd();
+        Ok(fd)
+    }
+
+    #[test]
+    fn read_only_opens_reuse_a_cached_fd_until_forget() {
+        let (fs, dir) = share("ro-fd-cache");
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        let entry = fs.lookup(CTX, fuse::ROOT_ID, c"f").unwrap();
+
+        open_handle_fd(&fs, entry.inode, libc::O_RDONLY).unwrap();
+        assert!(fs.ro_fds.lock().unwrap().fds.contains_key(&entry.inode));
+        open_handle_fd(&fs, entry.inode, libc::O_RDWR).unwrap();
+        assert_eq!(fs.ro_fds.lock().unwrap().fds.len(), 1);
+
+        fs.forget(CTX, entry.inode, 1);
+        assert!(fs.ro_fds.lock().unwrap().fds.is_empty());
+    }
+
+    #[test]
+    fn read_only_open_of_a_file_replaced_on_the_host_fails() {
+        let (fs, dir) = share("ro-fd-replaced");
+        std::fs::write(dir.join("f"), b"old").unwrap();
+        let entry = fs.lookup(CTX, fuse::ROOT_ID, c"f").unwrap();
+        open_handle_fd(&fs, entry.inode, libc::O_RDONLY).unwrap();
+
+        std::fs::write(dir.join("new"), b"new").unwrap();
+        std::fs::rename(dir.join("new"), dir.join("f")).unwrap();
+
+        assert!(open_handle_fd(&fs, entry.inode, libc::O_RDONLY).is_err());
+        assert!(fs.ro_fds.lock().unwrap().fds.is_empty());
+    }
+
+    #[test]
+    fn ro_fd_cache_evicts_the_oldest_entry_when_full() {
+        let mut cache = RoFdCache::default();
+        for inode in 0..=RO_FD_CACHE_SIZE as Inode {
+            cache.insert(inode, File::open("/dev/null").unwrap());
+        }
+        assert_eq!(cache.fds.len(), RO_FD_CACHE_SIZE);
+        assert!(!cache.fds.contains_key(&0));
+        assert!(cache.fds.contains_key(&(RO_FD_CACHE_SIZE as Inode)));
+    }
 
     #[test]
     fn open_options_tell_files_from_directories() {
