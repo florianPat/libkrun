@@ -916,13 +916,18 @@ pub fn build_microvm(
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     {
         intc = {
-            // If the system supports the in-kernel GIC, use it. Otherwise, fall back to the
-            // userspace implementation.
-            let gic: IrqChipDevice =
-                match HvfGicV3::new(vm_resources.vm_config().vcpu_count.unwrap() as u64) {
-                    Ok(hvfgic) => IrqChipDevice::new(Box::new(hvfgic)),
-                    Err(_) => IrqChipDevice::new(Box::new(GicV3::new(vcpu_list.clone()))),
-                };
+            // Nested virtualization needs the in-kernel GIC. Otherwise use the userspace GIC:
+            // with it, WFI exits reach the vCPU thread, which polls for an interrupt before it
+            // sleeps, while HVF puts a vCPU waiting on the in-kernel GIC to sleep at once.
+            let hvf_gic = if vm_resources.nested_enabled {
+                HvfGicV3::new(vm_resources.vm_config().vcpu_count.unwrap() as u64).ok()
+            } else {
+                None
+            };
+            let gic: IrqChipDevice = match hvf_gic {
+                Some(hvfgic) => IrqChipDevice::new(Box::new(hvfgic)),
+                None => IrqChipDevice::new(Box::new(GicV3::new(vcpu_list.clone()))),
+            };
             Arc::new(Mutex::new(gic))
         };
 
