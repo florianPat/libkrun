@@ -1989,10 +1989,12 @@ impl FileSystem for PassthroughFs {
             let res = match ihandle {
                 InodeHandle::Fd(fd) => unsafe { libc::futimens(fd, tvs.as_ptr()) },
                 InodeHandle::Path(ref c_path) => unsafe {
-                    let fd = libc::open(c_path.as_ptr(), libc::O_SYMLINK | libc::O_CLOEXEC);
-                    let res = libc::futimens(fd, tvs.as_ptr());
-                    libc::close(fd);
-                    res
+                    libc::utimensat(
+                        libc::AT_FDCWD,
+                        c_path.as_ptr(),
+                        tvs.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
                 },
             };
             if res < 0 {
@@ -2855,5 +2857,47 @@ impl FileSystem for PassthroughFs {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CTX: Context = Context {
+        uid: 0,
+        gid: 0,
+        pid: 0,
+    };
+
+    #[test]
+    fn setattr_sets_times_without_following_symlinks() {
+        let dir = std::env::temp_dir().join(format!("libkrun-{}-times", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        std::os::unix::fs::symlink("f", dir.join("l")).unwrap();
+        let cfg = Config {
+            root_dir: dir.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+
+        let mut attr: bindings::stat64 = unsafe { std::mem::zeroed() };
+        attr.st_mtime = 1_000_000_000;
+        attr.st_mtime_nsec = 5;
+        let link = fs.lookup(CTX, fuse::ROOT_ID, c"l").unwrap().inode;
+        let (st, _) = fs
+            .setattr(CTX, link, attr, None, SetattrValid::MTIME)
+            .unwrap();
+        assert_eq!((st.st_mtime, st.st_mtime_nsec), (1_000_000_000, 5));
+        let target = std::fs::metadata(dir.join("f")).unwrap();
+        assert_ne!(
+            std::os::unix::fs::MetadataExt::mtime(&target),
+            1_000_000_000
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
