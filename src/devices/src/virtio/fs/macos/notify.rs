@@ -189,6 +189,18 @@ extern "C" fn on_events(
     let Some(fs) = notifier.server.passthrough() else {
         return;
     };
+    use super::super::profile as p;
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = p::now_ns();
+    p::NOTIFY_CALLBACKS.fetch_add(1, Relaxed);
+    p::NOTIFY_EVENTS.fetch_add(count as u64, Relaxed);
+    struct Spent(u64);
+    impl Drop for Spent {
+        fn drop(&mut self) {
+            p::NOTIFY_CB_NS.fetch_add(p::now_ns() - self.0, Relaxed);
+        }
+    }
+    let _spent = Spent(t0);
 
     let mut messages = Vec::new();
     let mut seen = HashSet::new();
@@ -199,6 +211,7 @@ extern "C" fn on_events(
         ));
         for message in changes(path, flags, |p| fs.known_inode(p), || fs.open_inodes()) {
             if seen.insert(message.clone()) {
+                p::NOTIFY_MSGS.fetch_add(1, Relaxed);
                 messages.extend_from_slice(&message);
             }
         }

@@ -472,6 +472,7 @@ impl BusDevice for MmioTransport {
                     0x44 => self.update_queue_field(|q| q.ready = v == 1),
                     0x50 => {
                         // Queue notification - write to the eventfd for the specified queue.
+                        crate::virtio::fs::profile::mark_notify();
                         if let Some(eventfd) = self.queue_evts.get(v as usize) {
                             eventfd.write(1).unwrap();
                         } else {
