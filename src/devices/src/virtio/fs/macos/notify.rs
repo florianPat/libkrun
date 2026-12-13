@@ -142,13 +142,8 @@ impl Notifier {
         };
         match agent {
             Some(mut agent) => {
-                // Attributes cached before the agent (re)connected may have missed changes.
-                let all: Vec<u8> = fs
-                    .known_inodes()
-                    .into_iter()
-                    .flat_map(inval_inode)
-                    .collect();
-                let _ = agent.write_all(&all);
+                // Names and attributes cached before the agent (re)connected may have missed changes.
+                let _ = agent.write_all(&inc_epoch());
                 *self.guest.lock().unwrap() = Some(agent);
                 fs.set_notified(true);
             }
@@ -202,7 +197,7 @@ extern "C" fn on_events(
         let path = Path::new(std::ffi::OsStr::from_bytes(
             unsafe { CStr::from_ptr(path) }.to_bytes(),
         ));
-        for message in changes(path, flags, |p| fs.known_inode(p), || fs.known_inodes()) {
+        for message in changes(path, flags, |p| fs.known_inode(p)) {
             if seen.insert(message.clone()) {
                 messages.extend_from_slice(&message);
             }
@@ -221,15 +216,11 @@ extern "C" fn on_events(
 }
 
 /// The notifications one FSEvents event needs, for the inodes `known` maps host paths to.
-fn changes(
-    path: &Path,
-    flags: u32,
-    known: impl Fn(&Path) -> Option<u64>,
-    all_known: impl Fn() -> Vec<u64>,
-) -> Vec<Vec<u8>> {
+fn changes(path: &Path, flags: u32, known: impl Fn(&Path) -> Option<u64>) -> Vec<Vec<u8>> {
     if flags & (MUST_SCAN_SUB_DIRS | USER_DROPPED | KERNEL_DROPPED) != 0 {
-        // shortcut: drops every cached attribute and page; cached names stay until their timeout.
-        return all_known().into_iter().map(inval_inode).collect();
+        // One message, where invalidating each of a few hundred thousand known inodes flooded the
+        // guest whenever a busy host overran FSEvents.
+        return vec![inc_epoch()];
     }
 
     let mut out = Vec::new();
@@ -245,6 +236,11 @@ fn changes(
         out.push(inval_inode(inode));
     }
     out
+}
+
+/// Makes the guest look up every cached name again, which also refreshes the attributes (Linux 6.16).
+fn inc_epoch() -> Vec<u8> {
+    message(NotifyOpcode::IncEpoch, &[], &[])
 }
 
 fn inval_inode(inode: u64) -> Vec<u8> {
@@ -303,16 +299,16 @@ mod tests {
     #[test]
     fn a_new_name_invalidates_its_known_parent_only() {
         let known = |p: &Path| (p == Path::new("/r/dir")).then_some(5);
-        let out = changes(Path::new("/r/dir/new"), ITEM_CREATED, known, Vec::new);
+        let out = changes(Path::new("/r/dir/new"), ITEM_CREATED, known);
         assert_eq!(out, vec![inval_entry(5, b"new"), inval_inode(5)]);
     }
 
     #[test]
     fn a_modified_file_invalidates_itself() {
         let known = |p: &Path| (p == Path::new("/r/file")).then_some(3);
-        let out = changes(Path::new("/r/file"), 0x1000, known, Vec::new);
+        let out = changes(Path::new("/r/file"), 0x1000, known);
         assert_eq!(out, vec![inval_inode(3)]);
-        assert!(changes(Path::new("/r/other"), 0x1000, known, Vec::new).is_empty());
+        assert!(changes(Path::new("/r/other"), 0x1000, known).is_empty());
     }
 
     #[test]
@@ -334,8 +330,9 @@ mod tests {
     }
 
     #[test]
-    fn dropped_events_invalidate_everything_known() {
-        let out = changes(Path::new("/r"), KERNEL_DROPPED, |_| None, || vec![1, 2]);
-        assert_eq!(out, vec![inval_inode(1), inval_inode(2)]);
+    fn dropped_events_invalidate_everything_at_once() {
+        let out = changes(Path::new("/r"), KERNEL_DROPPED, |_| Some(1));
+        assert_eq!(out, vec![inc_epoch()]);
+        assert_eq!(header(&out[0]), (16, NotifyOpcode::IncEpoch as i32, 0));
     }
 }

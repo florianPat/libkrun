@@ -780,11 +780,6 @@ impl PassthroughFs {
             .map(|d| d.inode)
     }
 
-    /// Every inode the guest knows.
-    pub fn known_inodes(&self) -> Vec<Inode> {
-        self.inodes.read().unwrap().keys().copied().collect()
-    }
-
     fn inode_to_handle(&self, inode: Inode, supports_fd: bool) -> io::Result<InodeHandle> {
         debug!("inode_to_handle: inode={inode}");
         let data = self
