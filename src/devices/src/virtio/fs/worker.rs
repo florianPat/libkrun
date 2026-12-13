@@ -16,7 +16,6 @@ use vm_memory::GuestMemoryMmap;
 
 use super::super::{FsError, Queue};
 use super::augment_fs::AugmentFs;
-use super::defs::{HPQ_INDEX, REQ_INDEX};
 use super::descriptor_utils::{Reader, Writer};
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
@@ -26,7 +25,7 @@ use super::server::Server;
 use super::virtual_entry::VirtualDirEntry;
 use crate::virtio::{InterruptTransport, VirtioShmRegion};
 
-enum FsServer {
+pub enum FsServer {
     ReadWrite(Server<AugmentFs<PassthroughFs>>),
     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
     Null(Server<AugmentFs<NullFs>>),
@@ -85,7 +84,7 @@ pub struct FsWorker {
     mem: GuestMemoryMmap,
     allow_idmap: bool,
     shm_region: Option<VirtioShmRegion>,
-    server: FsServer,
+    server: Arc<FsServer>,
     stop_fd: EventFd,
     exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
@@ -93,21 +92,12 @@ pub struct FsWorker {
 }
 
 impl FsWorker {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        queues: Vec<Queue>,
-        queue_evts: Vec<Arc<EventFd>>,
-        interrupt: InterruptTransport,
-        mem: GuestMemoryMmap,
-        allow_idmap: bool,
-        shm_region: Option<VirtioShmRegion>,
+    /// Builds the file system server that all workers of a device share.
+    pub fn server(
         passthrough_cfg: Option<passthrough::Config>,
         read_only: bool,
         virtual_entries: Vec<VirtualDirEntry>,
-        stop_fd: EventFd,
-        exit_code: Arc<AtomicI32>,
-        #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
-    ) -> Result<Self, io::Error> {
+    ) -> Result<Arc<FsServer>, io::Error> {
         let inode_alloc = Arc::new(InodeAllocator::new());
         let server = match passthrough_cfg {
             Some(cfg) if read_only => {
@@ -132,7 +122,23 @@ impl FsWorker {
                 virtual_entries,
             ))),
         };
-        Ok(Self {
+        Ok(Arc::new(server))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        queues: Vec<Queue>,
+        queue_evts: Vec<Arc<EventFd>>,
+        interrupt: InterruptTransport,
+        mem: GuestMemoryMmap,
+        allow_idmap: bool,
+        shm_region: Option<VirtioShmRegion>,
+        server: Arc<FsServer>,
+        stop_fd: EventFd,
+        exit_code: Arc<AtomicI32>,
+        #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
+    ) -> Self {
+        Self {
             queues,
             queue_evts,
             interrupt,
@@ -144,7 +150,7 @@ impl FsWorker {
             exit_code,
             #[cfg(target_os = "macos")]
             map_sender,
-        })
+        }
     }
 
     pub fn run(self) -> thread::JoinHandle<()> {
@@ -155,26 +161,21 @@ impl FsWorker {
     }
 
     fn work(mut self) {
-        let virtq_hpq_ev_fd = self.queue_evts[HPQ_INDEX].as_raw_fd();
-        let virtq_req_ev_fd = self.queue_evts[REQ_INDEX].as_raw_fd();
         let stop_ev_fd = self.stop_fd.as_raw_fd();
 
         let epoll = Epoll::new().unwrap();
 
-        let _ = epoll.ctl(
-            ControlOperation::Add,
-            virtq_hpq_ev_fd,
-            &EpollEvent::new(EventSet::IN, virtq_hpq_ev_fd as u64),
-        );
-        let _ = epoll.ctl(
-            ControlOperation::Add,
-            virtq_req_ev_fd,
-            &EpollEvent::new(EventSet::IN, virtq_req_ev_fd as u64),
-        );
+        for (index, evt) in self.queue_evts.iter().enumerate() {
+            let _ = epoll.ctl(
+                ControlOperation::Add,
+                evt.as_raw_fd(),
+                &EpollEvent::new(EventSet::IN, index as u64),
+            );
+        }
         let _ = epoll.ctl(
             ControlOperation::Add,
             stop_ev_fd,
-            &EpollEvent::new(EventSet::IN, stop_ev_fd as u64),
+            &EpollEvent::new(EventSet::IN, u64::MAX),
         );
 
         loop {
@@ -182,24 +183,18 @@ impl FsWorker {
             match epoll.wait(epoll_events.len(), -1, epoll_events.as_mut_slice()) {
                 Ok(ev_cnt) => {
                     for event in &epoll_events[0..ev_cnt] {
-                        let source = event.fd();
                         let event_set = event.event_set();
-                        match event_set {
-                            EventSet::IN if source == virtq_hpq_ev_fd => {
-                                self.handle_event(HPQ_INDEX);
-                            }
-                            EventSet::IN if source == virtq_req_ev_fd => {
-                                self.handle_event(REQ_INDEX);
-                            }
-                            EventSet::IN if source == stop_ev_fd => {
+                        match (event_set, event.data()) {
+                            // The device drains the stop eventfd once every worker has seen it.
+                            (EventSet::IN, u64::MAX) => {
                                 debug!("stopping worker thread");
-                                let _ = self.stop_fd.read();
                                 return;
                             }
-                            _ => {
-                                log::warn!(
-                                    "Received unknown event: {event_set:?} from fd: {source:?}"
-                                );
+                            (EventSet::IN, index) if (index as usize) < self.queues.len() => {
+                                self.handle_event(index as usize);
+                            }
+                            (_, data) => {
+                                log::warn!("Received unknown event: {event_set:?} for {data}");
                             }
                         }
                     }
