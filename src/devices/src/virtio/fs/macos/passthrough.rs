@@ -1549,10 +1549,11 @@ impl FileSystem for PassthroughFs {
         // Every lookup costs a round trip through the VMM, so let the kernel fetch a directory's
         // attributes along with its entries, and look up names in one directory concurrently.
         // Neither `readdirplus` nor `lookup` takes a lock on the directory.
-        opts |= capable
-            & (FsOptions::DO_READDIRPLUS
-                | FsOptions::READDIRPLUS_AUTO
-                | FsOptions::PARALLEL_DIROPS);
+        opts |= capable & (FsOptions::DO_READDIRPLUS | FsOptions::PARALLEL_DIROPS);
+        // lab: KRUN_FS_RDPLUS=always makes every READDIR a READDIRPLUS.
+        if std::env::var("KRUN_FS_RDPLUS").as_deref() != Ok("always") {
+            opts |= capable & FsOptions::READDIRPLUS_AUTO;
+        }
 
         Ok(opts)
     }
