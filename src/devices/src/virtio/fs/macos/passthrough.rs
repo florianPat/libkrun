@@ -952,12 +952,43 @@ impl PassthroughFs {
         Err(ebadf())
     }
 
-    fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
-        let ihandle = self.inode_to_handle(inode, true)?;
-        let st = match ihandle {
-            InodeHandle::Path(c_path) => lstat(ctx, self.cfg.semantics, &c_path, false)
-                .map_err(|e| self.stale_if_unlinked(inode, e))?,
-            InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
+    fn do_getattr(
+        &self,
+        ctx: &Context,
+        inode: Inode,
+        handle: Option<Handle>,
+    ) -> io::Result<(bindings::stat64, Duration)> {
+        let fstat_open = |hd: &HandleData| {
+            fstat(
+                ctx,
+                self.cfg.semantics,
+                hd.file.read().unwrap().as_raw_fd(),
+                false,
+            )
+        };
+        let held = handle.and_then(|h| {
+            let handles = self.handles.read().unwrap();
+            handles.get(&h).filter(|hd| hd.inode == inode).cloned()
+        });
+        // A file the host replaced or removed loses its volfs path, but the guest may still hold it
+        // open; serve that file through the open fd, as a local file system would.
+        let any_open = || {
+            let handles = self.handles.read().unwrap();
+            handles.values().find(|hd| hd.inode == inode).cloned()
+        };
+        let st = if let Some(hd) = held {
+            fstat_open(&hd)?
+        } else {
+            match self.inode_to_handle(inode, true)? {
+                InodeHandle::Path(c_path) => match lstat(ctx, self.cfg.semantics, &c_path, false) {
+                    Ok(st) => st,
+                    Err(e) => match any_open() {
+                        Some(hd) if e.raw_os_error() == Some(libc::ENOENT) => fstat_open(&hd)?,
+                        _ => return Err(self.stale_if_unlinked(inode, e)),
+                    },
+                },
+                InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
+            }
         };
 
         Ok((st, self.cfg.attr_timeout))
@@ -1854,9 +1885,9 @@ impl FileSystem for PassthroughFs {
         &self,
         ctx: Context,
         inode: Inode,
-        _handle: Option<Handle>,
+        handle: Option<Handle>,
     ) -> io::Result<(bindings::stat64, Duration)> {
-        self.do_getattr(&ctx, inode)
+        self.do_getattr(&ctx, inode, handle)
     }
 
     fn setattr(
@@ -2024,7 +2055,7 @@ impl FileSystem for PassthroughFs {
             }
         }
 
-        self.do_getattr(&ctx, inode)
+        self.do_getattr(&ctx, inode, handle)
     }
 
     fn rename(
@@ -2918,6 +2949,38 @@ mod tests {
             Some(libc::ENOENT)
         );
         assert!(fs.lookup(CTX, fuse::ROOT_ID, &name("d")).unwrap().inode != d);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_file_replaced_on_the_host_keeps_its_attributes() {
+        let dir = std::env::temp_dir().join(format!("libkrun-{}-held", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), b"old!").unwrap();
+        let cfg = Config {
+            root_dir: dir.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let name = CString::new("f").unwrap();
+        let f = fs.lookup(CTX, fuse::ROOT_ID, &name).unwrap().inode;
+        let handle = fs.open(CTX, f, false, libc::O_RDONLY as u32).unwrap().0;
+
+        std::fs::write(dir.join("f.tmp"), b"new content").unwrap();
+        std::fs::rename(dir.join("f.tmp"), dir.join("f")).unwrap();
+
+        let size = |h| fs.getattr(CTX, f, h).map(|(st, _)| st.st_size);
+        assert_eq!(size(handle).unwrap(), 4);
+        assert_eq!(size(None).unwrap(), 4);
+        fs.release(CTX, f, 0, handle.unwrap(), false, false, None)
+            .unwrap();
+        assert_eq!(
+            size(None).unwrap_err().raw_os_error(),
+            estale().raw_os_error()
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
