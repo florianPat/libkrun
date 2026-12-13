@@ -11,7 +11,7 @@ use std::fmt::{Display, Formatter};
 use std::io;
 use std::ops::Range;
 use std::result;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -319,7 +319,17 @@ pub struct Vcpu {
     nested_enabled: bool,
 }
 
-const HALT_POLL_TIME: Duration = Duration::from_micros(50);
+/// How long a halted vCPU polls for an interrupt before it sleeps, from `KRUN_HALT_POLL_US`.
+/// Zero, the default, keeps the in-kernel GIC and no polling.
+pub fn halt_poll_time() -> Duration {
+    static TIME: LazyLock<Duration> = LazyLock::new(|| {
+        std::env::var("KRUN_HALT_POLL_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Duration::ZERO, Duration::from_micros)
+    });
+    *TIME
+}
 
 impl Vcpu {
     thread_local!(static TLS_VCPU_PTR: VcpuCell = const { Cell::new(None) });
@@ -623,7 +633,7 @@ impl Vcpu {
         timeout: Option<Duration>,
     ) {
         if self.vcpu_list.should_wait(hvf_vcpuid) {
-            let poll = timeout.map_or(HALT_POLL_TIME, |t| t.min(HALT_POLL_TIME));
+            let poll = timeout.map_or(halt_poll_time(), |t| t.min(halt_poll_time()));
             let poll_end = Instant::now() + poll;
             while Instant::now() < poll_end {
                 if receiver.try_recv().is_ok() {
