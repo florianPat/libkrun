@@ -704,8 +704,13 @@ pub struct PassthroughFs {
     // `cfg.writeback` is true and `init` was called with `FsOptions::WRITEBACK_CACHE`.
     writeback: AtomicBool,
     announce_submounts: AtomicBool,
+    // False while host change notifications are set up but no guest agent receives them.
+    long_timeouts_safe: AtomicBool,
     cfg: Config,
 }
+
+// Without host change notifications, the guest sees host edits only once its cache times out.
+const UNNOTIFIED_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl PassthroughFs {
     pub fn new(cfg: Config, inode_alloc: Arc<InodeAllocator>) -> io::Result<PassthroughFs> {
@@ -740,8 +745,25 @@ impl PassthroughFs {
 
             writeback: AtomicBool::new(false),
             announce_submounts: AtomicBool::new(false),
+            long_timeouts_safe: AtomicBool::new(true),
             cfg,
         })
+    }
+
+    /// Whether the guest receives host change notifications. Until it does, attribute and entry
+    /// timeouts are capped at one second.
+    pub fn set_notified(&self, notified: bool) {
+        self.long_timeouts_safe.store(notified, Ordering::Relaxed);
+    }
+
+    /// The attribute and entry timeouts for a reply.
+    fn timeouts(&self) -> (Duration, Duration) {
+        let (attr, entry) = (self.cfg.attr_timeout, self.cfg.entry_timeout);
+        if self.long_timeouts_safe.load(Ordering::Relaxed) {
+            (attr, entry)
+        } else {
+            (attr.min(UNNOTIFIED_TIMEOUT), entry.min(UNNOTIFIED_TIMEOUT))
+        }
     }
 
     /// The inode the guest knows for a host path, if any.
@@ -1079,7 +1101,7 @@ impl PassthroughFs {
             InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
         };
 
-        Ok((st, self.cfg.attr_timeout))
+        Ok((st, self.timeouts().0))
     }
 
     fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
@@ -1711,8 +1733,8 @@ impl FileSystem for PassthroughFs {
             generation: 0,
             attr: st,
             attr_flags,
-            attr_timeout: self.cfg.attr_timeout,
-            entry_timeout: self.cfg.entry_timeout,
+            attr_timeout: self.timeouts().0,
+            entry_timeout: self.timeouts().1,
         })
     }
 
@@ -3305,5 +3327,23 @@ mod tests {
         assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
         assert!(capacity > 0 && capacity <= RO_FD_CACHE_MAX);
         assert!(capacity as libc::rlim_t <= lim.rlim_cur / 4);
+    }
+
+    #[test]
+    fn long_timeouts_need_a_notified_guest() {
+        let dir = std::env::temp_dir();
+        let cfg = Config {
+            root_dir: dir.to_str().unwrap().to_string(),
+            attr_timeout: Duration::from_secs(60),
+            entry_timeout: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        let long = (Duration::from_secs(60), Duration::from_secs(60));
+        assert_eq!(fs.timeouts(), long);
+        fs.set_notified(false);
+        assert_eq!(fs.timeouts(), (UNNOTIFIED_TIMEOUT, UNNOTIFIED_TIMEOUT));
+        fs.set_notified(true);
+        assert_eq!(fs.timeouts(), long);
     }
 }
