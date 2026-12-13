@@ -164,7 +164,10 @@ impl FsWorker {
     pub fn run(self) -> thread::JoinHandle<()> {
         thread::Builder::new()
             .name("fs worker".into())
-            .spawn(|| self.work())
+            .spawn(|| {
+                utils::macos::qos::set_from_env("KRUN_LAB_QOS_FS");
+                self.work()
+            })
             .unwrap()
     }
 

@@ -467,6 +467,7 @@ impl Vcpu {
         let vcpu_thread = thread::Builder::new()
             .name(format!("fc_vcpu {}", self.cpu_index()))
             .spawn(move || {
+                utils::macos::qos::set_from_env("KRUN_LAB_QOS_VCPU");
                 self.init_thread_local_data()
                     .expect("Cannot cleanly initialize vcpu TLS.");
 
