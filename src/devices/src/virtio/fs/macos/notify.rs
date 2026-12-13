@@ -143,7 +143,7 @@ impl Notifier {
         match agent {
             Some(mut agent) => {
                 // Names and attributes cached before the agent (re)connected may have missed changes.
-                let _ = agent.write_all(&inc_epoch());
+                let _ = agent.write_all(&invalidate_all(fs.open_inodes()).concat());
                 *self.guest.lock().unwrap() = Some(agent);
                 fs.set_notified(true);
             }
@@ -197,7 +197,7 @@ extern "C" fn on_events(
         let path = Path::new(std::ffi::OsStr::from_bytes(
             unsafe { CStr::from_ptr(path) }.to_bytes(),
         ));
-        for message in changes(path, flags, |p| fs.known_inode(p)) {
+        for message in changes(path, flags, |p| fs.known_inode(p), || fs.open_inodes()) {
             if seen.insert(message.clone()) {
                 messages.extend_from_slice(&message);
             }
@@ -215,12 +215,16 @@ extern "C" fn on_events(
     }
 }
 
-/// The notifications one FSEvents event needs, for the inodes `known` maps host paths to.
-fn changes(path: &Path, flags: u32, known: impl Fn(&Path) -> Option<u64>) -> Vec<Vec<u8>> {
+/// The notifications one FSEvents event needs, for the inodes `known` maps host paths to and the
+/// inodes the guest holds `open`.
+fn changes<I: IntoIterator<Item = u64>>(
+    path: &Path,
+    flags: u32,
+    known: impl Fn(&Path) -> Option<u64>,
+    open: impl FnOnce() -> I,
+) -> Vec<Vec<u8>> {
     if flags & (MUST_SCAN_SUB_DIRS | USER_DROPPED | KERNEL_DROPPED) != 0 {
-        // One message, where invalidating each of a few hundred thousand known inodes flooded the
-        // guest whenever a busy host overran FSEvents.
-        return vec![inc_epoch()];
+        return invalidate_all(open());
     }
 
     let mut out = Vec::new();
@@ -238,7 +242,16 @@ fn changes(path: &Path, flags: u32, known: impl Fn(&Path) -> Option<u64>) -> Vec
     out
 }
 
-/// Makes the guest look up every cached name again, which also refreshes the attributes (Linux 6.16).
+/// Drops everything the guest may have cached about the share. INC_EPOCH alone only drops names: an
+/// open file is not looked up again, so its attributes and pages stay until they time out. Invalidating
+/// every known inode instead flooded the guest whenever a busy host overran FSEvents.
+fn invalidate_all(open: impl IntoIterator<Item = u64>) -> Vec<Vec<u8>> {
+    std::iter::once(inc_epoch())
+        .chain(open.into_iter().map(inval_inode))
+        .collect()
+}
+
+/// Makes the guest look up every cached name again (Linux 6.16).
 fn inc_epoch() -> Vec<u8> {
     message(NotifyOpcode::IncEpoch, &[], &[])
 }
@@ -299,16 +312,16 @@ mod tests {
     #[test]
     fn a_new_name_invalidates_its_known_parent_only() {
         let known = |p: &Path| (p == Path::new("/r/dir")).then_some(5);
-        let out = changes(Path::new("/r/dir/new"), ITEM_CREATED, known);
+        let out = changes(Path::new("/r/dir/new"), ITEM_CREATED, known, Vec::new);
         assert_eq!(out, vec![inval_entry(5, b"new"), inval_inode(5)]);
     }
 
     #[test]
     fn a_modified_file_invalidates_itself() {
         let known = |p: &Path| (p == Path::new("/r/file")).then_some(3);
-        let out = changes(Path::new("/r/file"), 0x1000, known);
+        let out = changes(Path::new("/r/file"), 0x1000, known, Vec::new);
         assert_eq!(out, vec![inval_inode(3)]);
-        assert!(changes(Path::new("/r/other"), 0x1000, known).is_empty());
+        assert!(changes(Path::new("/r/other"), 0x1000, known, Vec::new).is_empty());
     }
 
     #[test]
@@ -331,8 +344,21 @@ mod tests {
 
     #[test]
     fn dropped_events_invalidate_everything_at_once() {
-        let out = changes(Path::new("/r"), KERNEL_DROPPED, |_| Some(1));
+        let out = changes(Path::new("/r"), KERNEL_DROPPED, |_| Some(1), Vec::new);
         assert_eq!(out, vec![inc_epoch()]);
         assert_eq!(header(&out[0]), (16, NotifyOpcode::IncEpoch as i32, 0));
+    }
+
+    #[test]
+    fn dropped_events_also_invalidate_open_files_only() {
+        let out = changes(Path::new("/r"), USER_DROPPED, |_| Some(1), || [4, 9]);
+        assert_eq!(out, vec![inc_epoch(), inval_inode(4), inval_inode(9)]);
+        let (len, code, _) = header(&out[1]);
+        assert_eq!(
+            (len as usize, code),
+            (out[1].len(), NotifyOpcode::InvalInode as i32)
+        );
+        let body = NotifyInvalInodeOut::from_slice(&out[1][size_of::<OutHeader>()..]).unwrap();
+        assert_eq!((body.ino, body.off, body.len), (4, 0, 0));
     }
 }
