@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::AtomicI32;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
@@ -72,6 +73,10 @@ impl FsServer {
         }
     }
 }
+
+// Waking the worker through the queue eventfd takes several microseconds on macOS, about as long
+// as serving a GETATTR; a guest thread usually sends its next request well within this window.
+const POLL_TIME: Duration = Duration::from_micros(50);
 
 pub struct FsWorker {
     queues: Vec<Queue>,
@@ -218,6 +223,7 @@ impl FsWorker {
                 .unwrap();
 
             self.process_queue(queue_index);
+            self.poll_queue(queue_index);
 
             if !self.queues[queue_index]
                 .enable_notification(&self.mem)
@@ -225,6 +231,18 @@ impl FsWorker {
             {
                 break;
             }
+        }
+    }
+
+    fn poll_queue(&mut self, queue_index: usize) {
+        let mut deadline = Instant::now() + POLL_TIME;
+        while Instant::now() < deadline {
+            if self.queues[queue_index].is_empty(&self.mem) {
+                std::hint::spin_loop();
+                continue;
+            }
+            self.process_queue(queue_index);
+            deadline = Instant::now() + POLL_TIME;
         }
     }
 
