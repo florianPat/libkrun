@@ -27,6 +27,11 @@ where
     K1: Clone + Ord,
     K2: Clone + Ord,
 {
+    /// The main keys, in order.
+    pub fn keys(&self) -> impl Iterator<Item = &K1> {
+        self.main.keys()
+    }
+
     /// Create a new empty MultikeyBTreeMap.
     pub fn new() -> Self {
         MultikeyBTreeMap {

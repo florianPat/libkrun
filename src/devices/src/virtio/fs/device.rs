@@ -212,6 +212,16 @@ impl VirtioDevice for Fs {
             ActivateError::BadActivate
         })?;
 
+        #[cfg(target_os = "macos")]
+        if let (Ok(socket), Some(cfg)) = (
+            std::env::var("KRUN_FS_NOTIFY_SOCKET"),
+            self.passthrough_cfg.as_ref(),
+        ) {
+            if let Err(e) = super::macos::notify::start(server.clone(), &cfg.root_dir, &socket) {
+                error!("virtio_fs: host change notifications are off: {e}");
+            }
+        }
+
         // The first worker serves the high priority queue and the first request queue, every
         // further worker one more request queue.
         let mut queues = queues.into_iter();

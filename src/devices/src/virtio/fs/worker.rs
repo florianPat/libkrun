@@ -32,6 +32,14 @@ pub enum FsServer {
 }
 
 impl FsServer {
+    #[cfg(target_os = "macos")]
+    pub fn passthrough(&self) -> Option<&PassthroughFs> {
+        match self {
+            FsServer::ReadWrite(s) => Some(s.fs().inner()),
+            _ => None,
+        }
+    }
+
     fn handle_message(
         &self,
         r: Reader,
