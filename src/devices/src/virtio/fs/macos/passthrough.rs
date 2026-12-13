@@ -1483,10 +1483,13 @@ impl FileSystem for PassthroughFs {
         // Every lookup costs a round trip through the VMM, so let the kernel fetch a directory's
         // attributes along with its entries, and look up names in one directory concurrently.
         // Neither `readdirplus` nor `lookup` takes a lock on the directory.
-        opts |= capable
-            & (FsOptions::DO_READDIRPLUS
-                | FsOptions::READDIRPLUS_AUTO
-                | FsOptions::PARALLEL_DIROPS);
+        opts |= capable & (FsOptions::DO_READDIRPLUS | FsOptions::PARALLEL_DIROPS);
+        // With READDIRPLUS_AUTO, Linux asks for attributes only in the first READDIR of a
+        // directory and looks up the rest one name at a time. When the guest caches entries
+        // anyway, fetching every name with its attributes saves those round trips.
+        if !matches!(self.cfg.cache_policy, CachePolicy::Always) {
+            opts |= capable & FsOptions::READDIRPLUS_AUTO;
+        }
 
         Ok(opts)
     }
