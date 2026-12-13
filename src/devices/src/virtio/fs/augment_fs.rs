@@ -57,6 +57,10 @@ pub struct AugmentFs<T> {
 }
 
 impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
     /// Create a new overlay.
     ///
     /// `entries` are registered as virtual inodes in the root directory.
