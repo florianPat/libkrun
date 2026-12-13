@@ -11,9 +11,9 @@ use std::fmt::{Display, Formatter};
 use std::io;
 use std::ops::Range;
 use std::result;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
 use crate::vmm_config::machine_config::CpuFeaturesTemplate;
@@ -319,6 +319,18 @@ pub struct Vcpu {
     nested_enabled: bool,
 }
 
+/// How long a halted vCPU polls for an interrupt before it sleeps, from `KRUN_HALT_POLL_US`.
+/// Zero, the default, keeps the in-kernel GIC and no polling.
+pub fn halt_poll_time() -> Duration {
+    static TIME: LazyLock<Duration> = LazyLock::new(|| {
+        std::env::var("KRUN_HALT_POLL_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Duration::ZERO, Duration::from_micros)
+    });
+    *TIME
+}
+
 impl Vcpu {
     thread_local!(static TLS_VCPU_PTR: VcpuCell = const { Cell::new(None) });
 
@@ -612,6 +624,8 @@ impl Vcpu {
         }
     }
 
+    // Waking a sleeping vCPU thread costs 10 to 15 us; an interrupt for a guest thread that just
+    // blocked on I/O, such as a virtio-fs reply, usually arrives well within this window.
     fn wait_for_event(
         &mut self,
         hvf_vcpuid: u64,
@@ -619,6 +633,15 @@ impl Vcpu {
         timeout: Option<Duration>,
     ) {
         if self.vcpu_list.should_wait(hvf_vcpuid) {
+            let poll = timeout.map_or(halt_poll_time(), |t| t.min(halt_poll_time()));
+            let poll_end = Instant::now() + poll;
+            while Instant::now() < poll_end {
+                if receiver.try_recv().is_ok() {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+            let timeout = timeout.map(|t| t - poll);
             if let Some(timeout) = timeout {
                 match receiver.recv_timeout(timeout) {
                     Ok(_) => {}
