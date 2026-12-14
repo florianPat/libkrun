@@ -61,6 +61,15 @@ struct InodeData {
     is_dir: bool,
 }
 
+impl Drop for InodeData {
+    fn drop(&mut self) {
+        let fd = *self.unlinked_fd.get_mut();
+        if fd >= 0 {
+            unsafe { libc::close(fd as RawFd) };
+        }
+    }
+}
+
 enum InodeHandle {
     Fd(RawFd),
     Path(CString),
@@ -1043,13 +1052,24 @@ impl PassthroughFs {
         Ok(())
     }
 
-    /// Drops what this server keeps for an inode the guest has forgotten.
-    fn forgotten(&self, inode: Inode) {
-        self.ro_fds.lock().unwrap().fds.remove(&inode);
-        self.dir_snapshots
-            .lock()
-            .unwrap()
-            .retain(|_, (i, _)| *i != inode);
+    /// Drops references the guest gave up. Inodes that go away take their fds and listings with
+    /// them; those are closed after the inode map is unlocked, as close() can take long.
+    fn forget_inodes(&self, requests: impl IntoIterator<Item = (Inode, u64)>) {
+        let gone: Vec<Arc<InodeData>> = {
+            let mut inodes = self.inodes.write().unwrap();
+            requests
+                .into_iter()
+                .filter_map(|(inode, count)| forget_one(&mut inodes, inode, count))
+                .collect()
+        };
+        for data in gone {
+            let cached = self.ro_fds.lock().unwrap().fds.remove(&data.inode);
+            drop(cached);
+            self.dir_snapshots
+                .lock()
+                .unwrap()
+                .retain(|_, (i, _)| *i != data.inode);
+        }
     }
 
     fn open_inode_read_only(&self, inode: Inode, flags: i32) -> io::Result<File> {
@@ -1190,7 +1210,7 @@ impl PassthroughFs {
     }
 
     /// An fd that keeps the inode at `path` usable once an unlink or rename drops its last link,
-    /// after which its volfs path no longer resolves (closed in `forget_one`). The guest can only
+    /// after which its volfs path no longer resolves (closed with the `InodeData`). The guest can only
     /// reach an unlinked file through a handle it holds open, so a file is kept as a dup of that
     /// handle's fd, which spares a host open() on every unlink; a directory is opened, since a
     /// guest process may still sit in it. An inode with another link keeps its volfs path, and a
@@ -1238,7 +1258,7 @@ impl PassthroughFs {
             if old_fd >= 0 {
                 unsafe { libc::close(old_fd as RawFd) };
             }
-            // The tracked inode now owns `unlinked_fd` (closed in `forget_one`).
+            // The tracked inode now owns `unlinked_fd` (closed with its `InodeData`).
             Ok(true)
         } else {
             // No tracked inode for this (dev, ino): the caller keeps ownership
@@ -1695,11 +1715,13 @@ fn clear_suid_sgid(mode: u32) -> u32 {
     new_mode
 }
 
+/// Drops `count` references to `inode` and returns its data once the last one is gone, so the
+/// caller can close its fds after unlocking the map.
 fn forget_one(
     inodes: &mut MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>,
     inode: Inode,
     count: u64,
-) {
+) -> Option<Arc<InodeData>> {
     if let Some(data) = inodes.get(&inode) {
         // Acquiring the write lock on the inode map prevents new lookups from incrementing the
         // refcount but there is the possibility that a previous lookup already acquired a
@@ -1720,23 +1742,18 @@ fn forget_one(
                 == refcount
             {
                 if new_count == 0 {
-                    // If we have unlinked this inode, we have opened a file descriptor to be
-                    // able to operate on it without a path. Close it now.
-                    let fd = data.unlinked_fd.load(Ordering::Acquire);
-                    if fd >= 0 {
-                        unsafe { libc::close(fd as RawFd) };
-                    }
                     // We just removed the last refcount for this inode. There's no need for an
                     // acquire fence here because we hold a write lock on the inode map and any
                     // thread that is waiting to do a forget on the same inode will have to wait
                     // until we release the lock. So there's is no other release store for us to
                     // synchronize with before deleting the entry.
-                    inodes.remove(&inode);
+                    return inodes.remove(&inode);
                 }
                 break;
             }
         }
     }
+    None
 }
 
 impl FileSystem for PassthroughFs {
@@ -1860,23 +1877,11 @@ impl FileSystem for PassthroughFs {
     }
 
     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
-        let mut inodes = self.inodes.write().unwrap();
-
-        forget_one(&mut inodes, inode, count);
-        if inodes.get(&inode).is_none() {
-            self.forgotten(inode);
-        }
+        self.forget_inodes([(inode, count)]);
     }
 
     fn batch_forget(&self, _ctx: Context, requests: Vec<(Inode, u64)>) {
-        let mut inodes = self.inodes.write().unwrap();
-
-        for (inode, count) in requests {
-            forget_one(&mut inodes, inode, count);
-            if inodes.get(&inode).is_none() {
-                self.forgotten(inode);
-            }
-        }
+        self.forget_inodes(requests);
     }
 
     fn opendir(
@@ -1991,11 +1996,11 @@ impl FileSystem for PassthroughFs {
             match add_entry(dir_entry, entry) {
                 // The entry did not fit, so the kernel never saw the reference this lookup took.
                 Ok(0) => {
-                    forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
+                    self.forget_inodes([(looked_up, 1)]);
                     Ok(0)
                 }
                 Err(e) => {
-                    forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
+                    self.forget_inodes([(looked_up, 1)]);
                     Err(e)
                 }
                 added => added,
