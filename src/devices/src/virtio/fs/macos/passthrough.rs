@@ -1330,7 +1330,7 @@ impl PassthroughFs {
             }
 
             unsafe { libc::close(fd) };
-            self.lookup(ctx, parent, name)
+            self.do_lookup(ctx, parent, name)
         }
     }
 
@@ -1369,7 +1369,79 @@ impl PassthroughFs {
             let ihandle = InodeHandle::Path(c_path);
             set_secctx(&ihandle, secctx, false)?
         };
-        self.lookup(ctx, parent, name)
+        self.do_lookup(ctx, parent, name)
+    }
+
+    fn do_lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+        let parent_data = self
+            .inodes
+            .read()
+            .unwrap()
+            .get(&parent)
+            .cloned()
+            .ok_or_else(ebadf)?;
+
+        let c_path = self.name_to_path(parent, name)?;
+        let st = lstat(&ctx, self.cfg.semantics, &c_path, false)
+            .map_err(|e| self.stale_if_unlinked(parent, e))?;
+
+        debug!(
+            "lookup: inode={} path={}",
+            st.st_ino,
+            c_path.to_str().unwrap()
+        );
+
+        let mut attr_flags: u32 = 0;
+
+        if st.st_mode & libc::S_IFMT == libc::S_IFDIR
+            && self.announce_submounts.load(Ordering::Relaxed)
+            && (st.st_dev != parent_data.dev)
+        {
+            attr_flags |= fuse::ATTR_SUBMOUNT;
+        }
+
+        let altkey = InodeAltKey {
+            ino: st.st_ino,
+            dev: st.st_dev,
+        };
+        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
+
+        let inode = if let Some(data) = data {
+            // Matches with the release store in `forget`.
+            data.refcount.fetch_add(1, Ordering::Acquire);
+            data.inode
+        } else {
+            // There is a possible race here where 2 threads end up adding the same file
+            // into the inode list.  However, since each of those will get a unique Inode
+            // value and unique file descriptors this shouldn't be that much of a problem.
+            let inode = self.inode_alloc.next();
+            self.inodes.write().unwrap().insert(
+                inode,
+                InodeAltKey {
+                    ino: st.st_ino,
+                    dev: st.st_dev,
+                },
+                Arc::new(InodeData {
+                    inode,
+                    ino: st.st_ino,
+                    dev: st.st_dev,
+                    refcount: AtomicU64::new(1),
+                    unlinked_fd: AtomicI64::new(-1),
+                    is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
+                }),
+            );
+
+            inode
+        };
+
+        Ok(Entry {
+            inode,
+            generation: 0,
+            attr: st,
+            attr_flags,
+            attr_timeout: self.timeouts().0,
+            entry_timeout: self.timeouts().1,
+        })
     }
 
     fn parse_open_flags(&self, flags: i32) -> i32 {
@@ -1772,75 +1844,19 @@ impl FileSystem for PassthroughFs {
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        let parent_data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .cloned()
-            .ok_or_else(ebadf)?;
-
-        let c_path = self.name_to_path(parent, name)?;
-        let st = lstat(&ctx, self.cfg.semantics, &c_path, false)
-            .map_err(|e| self.stale_if_unlinked(parent, e))?;
-
-        debug!(
-            "lookup: inode={} path={}",
-            st.st_ino,
-            c_path.to_str().unwrap()
-        );
-
-        let mut attr_flags: u32 = 0;
-
-        if st.st_mode & libc::S_IFMT == libc::S_IFDIR
-            && self.announce_submounts.load(Ordering::Relaxed)
-            && (st.st_dev != parent_data.dev)
-        {
-            attr_flags |= fuse::ATTR_SUBMOUNT;
+        match self.do_lookup(ctx, parent, name) {
+            // A notified guest hears of a host create (INVAL_ENTRY, or INC_EPOCH after lost
+            // events), so it may cache that the name is missing.
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENOENT)
+                    && self.long_timeouts_safe.load(Ordering::Relaxed) =>
+            {
+                let mut entry = Entry::without_attributes();
+                entry.entry_timeout = self.timeouts().1;
+                Ok(entry)
+            }
+            result => result,
         }
-
-        let altkey = InodeAltKey {
-            ino: st.st_ino,
-            dev: st.st_dev,
-        };
-        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
-
-        let inode = if let Some(data) = data {
-            // Matches with the release store in `forget`.
-            data.refcount.fetch_add(1, Ordering::Acquire);
-            data.inode
-        } else {
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
-            let inode = self.inode_alloc.next();
-            self.inodes.write().unwrap().insert(
-                inode,
-                InodeAltKey {
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                },
-                Arc::new(InodeData {
-                    inode,
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                    refcount: AtomicU64::new(1),
-                    unlinked_fd: AtomicI64::new(-1),
-                    is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
-                }),
-            );
-
-            inode
-        };
-
-        Ok(Entry {
-            inode,
-            generation: 0,
-            attr: st,
-            attr_flags,
-            attr_timeout: self.timeouts().0,
-            entry_timeout: self.timeouts().1,
-        })
     }
 
     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
@@ -1922,7 +1938,7 @@ impl FileSystem for PassthroughFs {
                     Some(mode & !umask),
                 )?;
             }
-            self.lookup(ctx, parent, name)
+            self.do_lookup(ctx, parent, name)
         } else {
             Err(linux_error(io::Error::last_os_error()))
         }
@@ -1962,7 +1978,7 @@ impl FileSystem for PassthroughFs {
         self.do_readdir(inode, handle, size, offset, |dir_entry| {
             // The directory stream keeps each name without a NUL, and without "." and "..".
             let name = CString::new(dir_entry.name).map_err(|_| einval())?;
-            let entry = match self.lookup(ctx, inode, &name) {
+            let entry = match self.do_lookup(ctx, inode, &name) {
                 Ok(entry) => entry,
                 // A name removed since the directory was read still lists, without attributes,
                 // instead of ending the reply early.
@@ -2080,7 +2096,7 @@ impl FileSystem for PassthroughFs {
         // Safe because we just opened this fd.
         let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
 
-        let entry = self.lookup(ctx, parent, name)?;
+        let entry = self.do_lookup(ctx, parent, name)?;
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
@@ -2508,7 +2524,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
         if res == 0 {
-            self.lookup(ctx, newparent, newname)
+            self.do_lookup(ctx, newparent, newname)
         } else {
             Err(linux_error(io::Error::last_os_error()))
         }
@@ -2534,7 +2550,7 @@ impl FileSystem for PassthroughFs {
                 set_secctx(&ihandle, secctx, true)?
             };
 
-            let mut entry = self.lookup(ctx, parent, name)?;
+            let mut entry = self.do_lookup(ctx, parent, name)?;
             if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
                 let mode = libc::S_IFLNK | 0o777;
                 set_stat(
@@ -3482,6 +3498,37 @@ mod tests {
         assert_eq!(fs.timeouts(), long);
         fs.set_notified(false);
         assert_eq!(fs.timeouts(), capped);
+    }
+
+    #[test]
+    fn missing_names_are_cached_only_while_notified() {
+        let (fs, dir) = share("negative");
+        let errno = fs
+            .lookup(CTX, fuse::ROOT_ID, c"x")
+            .err()
+            .unwrap()
+            .raw_os_error();
+        assert_eq!(errno, Some(libc::ENOENT));
+
+        fs.set_notified(true);
+        let entry = fs.lookup(CTX, fuse::ROOT_ID, c"x").unwrap();
+        assert_eq!((entry.inode, entry.entry_timeout), (0, fs.timeouts().1));
+        let flags = libc::O_WRONLY as u32;
+        let (entry, ..) = fs
+            .create(
+                CTX,
+                fuse::ROOT_ID,
+                c"x",
+                0o644,
+                false,
+                flags,
+                0,
+                Extensions::default(),
+            )
+            .unwrap();
+        assert_ne!(entry.inode, 0);
+        assert_ne!(fs.lookup(CTX, fuse::ROOT_ID, c"x").unwrap().inode, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
