@@ -108,7 +108,8 @@ impl Fs {
         config.num_request_queues = queues;
         let inline = Arc::new(InlineQueues::from_env());
         log::warn!(
-            "lab virtio-fs knobs: entry={entry_timeout:?} attr={attr_timeout:?} cache={cache_policy:?} writeback={writeback} queues={queues} inline={}",
+            "lab virtio-fs knobs: entry={entry_timeout:?} attr={attr_timeout:?} cache={cache_policy:?} writeback={writeback} queues={queues} inline={}/{}",
+            std::env::var("KRUN_FS_INLINE").unwrap_or_default(),
             inline.max()
         );
 
