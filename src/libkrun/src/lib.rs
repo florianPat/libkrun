@@ -547,12 +547,18 @@ pub unsafe extern "C" fn krun_init_log(target: RawFd, level: u32, style: u32, op
 
 #[no_mangle]
 pub extern "C" fn krun_create_ctx() -> i32 {
-    let ctx_cfg = {
+    #[allow(unused_mut)]
+    let mut ctx_cfg = {
         ContextConfig {
             krunfw: KrunfwBindings::new(),
             ..Default::default()
         }
     };
+    // Lab knob for VMMs that don't call krun_set_balloon_free_page_reporting_mode(), such as krunkit.
+    #[cfg(not(feature = "tee"))]
+    if std::env::var("KRUN_BALLOON_REPLACE").as_deref() == Ok("1") {
+        ctx_cfg.vmr.balloon_free_page_reporting_mode = FreePageReportingMode::Replace;
+    }
 
     let ctx_id = CTX_IDS.fetch_add(1, Ordering::SeqCst);
     if ctx_id == i32::MAX || CTX_MAP.lock().unwrap().contains_key(&(ctx_id as u32)) {
