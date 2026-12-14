@@ -200,12 +200,12 @@ fn serve_inline(mem: &GuestMemoryMmap, head: &DescriptorChain) -> bool {
 /// Serves request queues on the vCPU thread that notified them, as long as no other thread is
 /// serving the same queue, at most `KRUN_FS_INLINE_MAX` requests per notification.
 ///
-/// `KRUN_FS_INLINE=1` does so only for a queue that has been idle for at least
+/// By default (`KRUN_FS_INLINE=1`) it does so only for a queue that has been idle for at least
 /// `KRUN_FS_INLINE_IDLE_US` (default 10): a request that follows the previous one more closely goes
 /// to the worker, which then polls for the rest of the burst. Serving on the vCPU adds the request's
 /// service time to the guest's MMIO exit, which a polling worker overlaps with it; it saves the
 /// wakeup of a sleeping worker.
-/// `KRUN_FS_INLINE=2` serves every notification inline.
+/// `KRUN_FS_INLINE=2` serves every notification inline, `KRUN_FS_INLINE=0` none.
 #[derive(Default)]
 pub struct InlineQueues {
     max: usize,
@@ -225,9 +225,9 @@ impl InlineQueues {
             .and_then(|v| v.parse().ok())
             .map_or(DEFAULT_INLINE_IDLE, Duration::from_micros);
         match std::env::var("KRUN_FS_INLINE").as_deref() {
-            Ok("1") => Self::new(max, idle),
+            Ok("0") => Self::new(0, Duration::ZERO),
             Ok("2") => Self::new(max, Duration::ZERO),
-            _ => Self::new(0, Duration::ZERO),
+            _ => Self::new(max, idle),
         }
     }
 
