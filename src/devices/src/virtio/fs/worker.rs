@@ -6,7 +6,7 @@ use utils::worker_message::WorkerMessage;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::AtomicI32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -85,18 +85,158 @@ impl FsServer {
 // as serving a GETATTR; a guest thread usually sends its next request well within this window.
 const POLL_TIME: Duration = Duration::from_micros(50);
 
-pub struct FsWorker {
-    queues: Vec<Queue>,
-    queue_evts: Vec<Arc<EventFd>>,
-    interrupt: InterruptTransport,
-    mem: GuestMemoryMmap,
-    allow_idmap: bool,
-    shm_region: Option<VirtioShmRegion>,
-    server: Arc<FsServer>,
-    stop_fd: EventFd,
-    exit_code: Arc<AtomicI32>,
+/// A request queue with its notification eventfd. The worker thread serves it, and in inline mode
+/// also the vCPU thread that notified it, whichever holds the lock.
+pub struct SharedQueue {
+    queue: Mutex<Queue>,
+    evt: Arc<EventFd>,
+}
+
+impl SharedQueue {
+    pub fn new(queue: Queue, evt: Arc<EventFd>) -> Self {
+        Self {
+            queue: Mutex::new(queue),
+            evt,
+        }
+    }
+}
+
+/// What serving a request needs; shared by the workers and vCPU threads of a device.
+pub struct FsContext {
+    pub interrupt: InterruptTransport,
+    pub mem: GuestMemoryMmap,
+    pub allow_idmap: bool,
+    pub shm_region: Option<VirtioShmRegion>,
+    pub server: Arc<FsServer>,
+    pub exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
-    map_sender: Option<Sender<WorkerMessage>>,
+    pub map_sender: Option<Sender<WorkerMessage>>,
+}
+
+impl FsContext {
+    /// Serves up to `limit` requests from `queue` and returns how many it served.
+    fn process_queue(&self, queue: &mut Queue, limit: usize) -> usize {
+        let mut served = 0;
+        while served < limit {
+            let Some(head) = queue.pop(&self.mem) else {
+                break;
+            };
+            served += 1;
+            let reader = Reader::new(&self.mem, head.clone())
+                .map_err(FsError::QueueReader)
+                .unwrap();
+            let writer = Writer::new(&self.mem, head.clone())
+                .map_err(FsError::QueueWriter)
+                .unwrap();
+
+            let len = match self.server.handle_message(
+                reader,
+                writer,
+                self.allow_idmap,
+                &self.shm_region,
+                &self.exit_code,
+                #[cfg(target_os = "macos")]
+                &self.map_sender,
+            ) {
+                Ok(len) => len,
+                Err(e) => {
+                    error!("error handling message: {e:?}");
+                    0
+                }
+            };
+
+            if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
+                error!("failed to add used elements to the queue: {e:?}");
+            }
+
+            if queue.needs_notification(&self.mem).unwrap() {
+                self.interrupt.signal_used_queue();
+            }
+        }
+        served
+    }
+}
+
+/// Serves request queues on the vCPU thread that notified them, as long as no other thread is
+/// serving the same queue (`KRUN_FS_INLINE=1`, at most `KRUN_FS_INLINE_MAX` requests per notification).
+#[derive(Default)]
+pub struct InlineQueues {
+    max: usize,
+    // Indexed by queue index; None for queues that only the worker serves.
+    active: RwLock<Option<(Arc<FsContext>, Vec<Option<Arc<SharedQueue>>>)>>,
+}
+
+impl InlineQueues {
+    pub fn from_env() -> Self {
+        let on = std::env::var("KRUN_FS_INLINE").as_deref() == Ok("1");
+        let max = std::env::var("KRUN_FS_INLINE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_INLINE_MAX);
+        Self::new(if on { max } else { 0 })
+    }
+
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            active: RwLock::new(None),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.max > 0
+    }
+
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    pub fn activate(&self, ctx: Arc<FsContext>, queues: Vec<Option<Arc<SharedQueue>>>) {
+        *self.active.write().unwrap() = Some((ctx, queues));
+    }
+
+    /// Waits for vCPU threads still serving requests, then leaves every queue to the workers.
+    pub fn deactivate(&self) {
+        *self.active.write().unwrap() = None;
+    }
+
+    /// Handles the guest's notification for queue `index`; false leaves it to the worker. Requests
+    /// beyond the limit go to the worker too, so a burst cannot hold the vCPU for long.
+    pub fn notify(&self, index: u32) -> bool {
+        let active = self.active.read().unwrap();
+        let Some((ctx, queues)) = active.as_ref() else {
+            return false;
+        };
+        let Some(Some(sq)) = queues.get(index as usize) else {
+            return false;
+        };
+        // Whoever holds the lock serves the queue to empty before re-enabling notifications, or
+        // the worker gets the eventfd from the caller, so a busy queue loses no request.
+        let Ok(mut queue) = sq.queue.try_lock() else {
+            return false;
+        };
+        let mut budget = self.max;
+        loop {
+            queue.disable_notification(&ctx.mem).unwrap();
+            budget -= ctx.process_queue(&mut queue, budget);
+            if !queue.enable_notification(&ctx.mem).unwrap() {
+                return true;
+            }
+            if budget == 0 {
+                drop(queue);
+                let _ = sq.evt.write(1);
+                return true;
+            }
+        }
+    }
+}
+
+const DEFAULT_INLINE_MAX: usize = 16;
+
+pub struct FsWorker {
+    queues: Vec<Arc<SharedQueue>>,
+    ctx: Arc<FsContext>,
+    stop_fd: EventFd,
 }
 
 impl FsWorker {
@@ -133,31 +273,11 @@ impl FsWorker {
         Ok(Arc::new(server))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        queues: Vec<Queue>,
-        queue_evts: Vec<Arc<EventFd>>,
-        interrupt: InterruptTransport,
-        mem: GuestMemoryMmap,
-        allow_idmap: bool,
-        shm_region: Option<VirtioShmRegion>,
-        server: Arc<FsServer>,
-        stop_fd: EventFd,
-        exit_code: Arc<AtomicI32>,
-        #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
-    ) -> Self {
+    pub fn new(queues: Vec<Arc<SharedQueue>>, ctx: Arc<FsContext>, stop_fd: EventFd) -> Self {
         Self {
             queues,
-            queue_evts,
-            interrupt,
-            mem,
-            allow_idmap,
-            shm_region,
-            server,
+            ctx,
             stop_fd,
-            exit_code,
-            #[cfg(target_os = "macos")]
-            map_sender,
         }
     }
 
@@ -173,10 +293,10 @@ impl FsWorker {
 
         let epoll = Epoll::new().unwrap();
 
-        for (index, evt) in self.queue_evts.iter().enumerate() {
+        for (index, sq) in self.queues.iter().enumerate() {
             let _ = epoll.ctl(
                 ControlOperation::Add,
-                evt.as_raw_fd(),
+                sq.evt.as_raw_fd(),
                 &EpollEvent::new(EventSet::IN, index as u64),
             );
         }
@@ -216,72 +336,126 @@ impl FsWorker {
 
     fn handle_event(&mut self, queue_index: usize) {
         debug!("Fs: queue event: {queue_index}");
-        if let Err(e) = self.queue_evts[queue_index].read() {
+        let sq = &self.queues[queue_index];
+        if let Err(e) = sq.evt.read() {
             error!("Failed to get queue event: {e:?}");
         }
 
+        let mem = &self.ctx.mem;
+        let mut queue = sq.queue.lock().unwrap();
         loop {
-            self.queues[queue_index]
-                .disable_notification(&self.mem)
-                .unwrap();
+            queue.disable_notification(mem).unwrap();
 
-            self.process_queue(queue_index);
-            self.poll_queue(queue_index);
+            self.ctx.process_queue(&mut queue, usize::MAX);
+            self.poll_queue(&mut queue);
 
-            if !self.queues[queue_index]
-                .enable_notification(&self.mem)
-                .unwrap()
-            {
+            if !queue.enable_notification(mem).unwrap() {
                 break;
             }
         }
     }
 
-    fn poll_queue(&mut self, queue_index: usize) {
+    fn poll_queue(&self, queue: &mut Queue) {
         let mut deadline = Instant::now() + POLL_TIME;
         while Instant::now() < deadline {
-            if self.queues[queue_index].is_empty(&self.mem) {
+            if queue.is_empty(&self.ctx.mem) {
                 std::hint::spin_loop();
                 continue;
             }
-            self.process_queue(queue_index);
+            self.ctx.process_queue(queue, usize::MAX);
             deadline = Instant::now() + POLL_TIME;
         }
     }
+}
 
-    fn process_queue(&mut self, queue_index: usize) {
-        let queue = &mut self.queues[queue_index];
-        while let Some(head) = queue.pop(&self.mem) {
-            let reader = Reader::new(&self.mem, head.clone())
-                .map_err(FsError::QueueReader)
-                .unwrap();
-            let writer = Writer::new(&self.mem, head.clone())
-                .map_err(FsError::QueueWriter)
-                .unwrap();
+#[cfg(test)]
+mod tests {
+    use utils::eventfd::EFD_NONBLOCK;
+    use vm_memory::{Bytes, GuestAddress};
 
-            let len = match self.server.handle_message(
-                reader,
-                writer,
-                self.allow_idmap,
-                &self.shm_region,
-                &self.exit_code,
-                #[cfg(target_os = "macos")]
-                &self.map_sender,
-            ) {
-                Ok(len) => len,
-                Err(e) => {
-                    error!("error handling message: {e:?}");
-                    0
-                }
+    use super::super::fuse::{InHeader, Opcode};
+    use super::*;
+    use crate::legacy::DummyIrqChip;
+    use crate::virtio::queue::tests::VirtQueue;
+    use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+
+    fn setup(mem: &GuestMemoryMmap, max: usize) -> (VirtQueue<'_>, Arc<SharedQueue>, InlineQueues) {
+        let vq = VirtQueue::new(GuestAddress(0), mem, 16);
+        let evt = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let sq = Arc::new(SharedQueue::new(vq.create_queue(), evt));
+        let ctx = Arc::new(FsContext {
+            interrupt: InterruptTransport::new(DummyIrqChip::new().into(), "fs".into()).unwrap(),
+            mem: mem.clone(),
+            allow_idmap: false,
+            shm_region: None,
+            server: FsWorker::server(None, false, Vec::new()).unwrap(),
+            exit_code: Arc::new(AtomicI32::new(0)),
+            #[cfg(target_os = "macos")]
+            map_sender: None,
+        });
+        let inline = InlineQueues::new(max);
+        inline.activate(ctx, vec![None, Some(sq.clone())]);
+        (vq, sq, inline)
+    }
+
+    /// Queues `n` STATFS requests (header only) the way the guest does.
+    fn add_requests(mem: &GuestMemoryMmap, vq: &VirtQueue, n: u16) {
+        for i in 0..n {
+            let (d, buf) = (2 * i, 0x10000 + u64::from(i) * 0x1000);
+            let hdr = InHeader {
+                len: std::mem::size_of::<InHeader>() as u32,
+                opcode: Opcode::Statfs as u32,
+                unique: u64::from(i) + 1,
+                ..Default::default()
             };
-
-            if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
-                error!("failed to add used elements to the queue: {e:?}");
-            }
-
-            if queue.needs_notification(&self.mem).unwrap() {
-                self.interrupt.signal_used_queue();
-            }
+            mem.write_obj(hdr, GuestAddress(buf)).unwrap();
+            vq.dtable[d as usize].set(buf, hdr.len, VIRTQ_DESC_F_NEXT, d + 1);
+            vq.dtable[d as usize + 1].set(buf + 0x800, 0x400, VIRTQ_DESC_F_WRITE, 0);
+            let idx = vq.avail.idx.get();
+            vq.avail.ring[usize::from(idx) % 16].set(d);
+            vq.avail.idx.set(idx + 1);
         }
+    }
+
+    fn mem() -> GuestMemoryMmap {
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap()
+    }
+
+    #[test]
+    fn inline_serves_the_queue_without_waking_the_worker() {
+        let mem = mem();
+        let (vq, sq, inline) = setup(&mem, 16);
+        add_requests(&mem, &vq, 3);
+        assert!(inline.notify(1));
+        assert_eq!(vq.used.idx.get(), 3);
+        assert!(vq.used.ring[0].get().len > 0);
+        assert!(sq.evt.read().is_err());
+    }
+
+    #[test]
+    fn inline_leaves_hiprio_busy_and_inactive_queues_to_the_worker() {
+        let mem = mem();
+        let (vq, sq, inline) = setup(&mem, 16);
+        add_requests(&mem, &vq, 1);
+        assert!(!inline.notify(0));
+        assert!(!inline.notify(7));
+        let held = sq.queue.lock().unwrap();
+        assert!(!inline.notify(1));
+        drop(held);
+        assert_eq!(vq.used.idx.get(), 0);
+        inline.deactivate();
+        assert!(!inline.notify(1));
+        assert_eq!(vq.used.idx.get(), 0);
+    }
+
+    #[test]
+    fn inline_hands_requests_beyond_the_limit_to_the_worker() {
+        let mem = mem();
+        let (vq, sq, inline) = setup(&mem, 2);
+        add_requests(&mem, &vq, 3);
+        assert!(inline.notify(1));
+        assert_eq!(vq.used.idx.get(), 2);
+        assert_eq!(sq.evt.read().unwrap(), 1);
+        assert!(!sq.queue.lock().unwrap().is_empty(&mem));
     }
 }

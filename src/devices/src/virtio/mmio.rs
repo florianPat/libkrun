@@ -232,6 +232,14 @@ impl MmioTransport {
         self.device.clone()
     }
 
+    /// Handles writes to the queue notify register on the writing vCPU thread, if the device can.
+    pub fn queue_notify_fast_write(&self) -> Option<crate::FastWrite> {
+        let handler = self.locked_device().queue_notify_handler()?;
+        Some(Arc::new(move |data: &[u8]| {
+            data.len() == 4 && handler(byte_order::read_le_u32(data))
+        }))
+    }
+
     /// Returns a reference to the queue eventfds. Used by the VMM to register
     /// queue notifications with KVM.
     pub fn queue_evts(&self) -> &[Arc<EventFd>] {
