@@ -472,7 +472,13 @@ mod tests {
         let vq = VirtQueue::new(GuestAddress(0), mem, 16);
         let evt = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
         let sq = Arc::new(SharedQueue::new(vq.create_queue(), evt));
-        let ctx = Arc::new(FsContext {
+        let inline = InlineQueues::new(max, min_idle);
+        inline.activate(context(mem), vec![None, Some(sq.clone())]);
+        (vq, sq, inline)
+    }
+
+    fn context(mem: &GuestMemoryMmap) -> Arc<FsContext> {
+        Arc::new(FsContext {
             interrupt: InterruptTransport::new(DummyIrqChip::new().into(), "fs".into()).unwrap(),
             mem: mem.clone(),
             allow_idmap: false,
@@ -481,10 +487,7 @@ mod tests {
             exit_code: Arc::new(AtomicI32::new(0)),
             #[cfg(target_os = "macos")]
             map_sender: None,
-        });
-        let inline = InlineQueues::new(max, min_idle);
-        inline.activate(ctx, vec![None, Some(sq.clone())]);
-        (vq, sq, inline)
+        })
     }
 
     /// Queues `n` STATFS requests (header only) the way the guest does.
@@ -516,7 +519,8 @@ mod tests {
             vq.dtable[d as usize].set(buf, hlen, VIRTQ_DESC_F_NEXT, d + 1);
             vq.dtable[d as usize + 1].set(buf + 0x800, 0x400, VIRTQ_DESC_F_WRITE, 0);
             let idx = vq.avail.idx.get();
-            vq.avail.ring[usize::from(idx) % 16].set(d);
+            vq.avail.ring[usize::from(idx % vq.size())].set(d);
+            std::sync::atomic::fence(Ordering::Release);
             vq.avail.idx.set(idx + 1);
         }
     }
@@ -616,6 +620,81 @@ mod tests {
         assert_eq!(vq.used.idx.get(), 2);
         assert_eq!(vq.used.ring[0].get().len, 0);
         assert!(vq.used.ring[1].get().len > 0);
+    }
+
+    // With EVENT_IDX the guest kicks only once the device's avail_event says so: it must point at
+    // the first request the device has not taken, or a deferred request waits forever.
+    #[test]
+    fn event_idx_asks_for_a_kick_at_the_next_request_after_inline_serving() {
+        let mem = mem();
+        for (max, ops, served) in [
+            (16, vec![Opcode::Statfs; 3], 3),
+            (2, vec![Opcode::Statfs; 3], 2),
+            (16, vec![Opcode::Statfs, Opcode::Read, Opcode::Statfs], 1),
+        ] {
+            let (vq, sq, inline) = setup(&mem, max, Duration::ZERO);
+            sq.queue.lock().unwrap().set_event_idx(true);
+            add_ops(&mem, &vq, &ops);
+            assert!(inline.notify(1));
+            assert_eq!(vq.used.idx.get(), served);
+            assert_eq!(vq.used.event.get(), served, "{ops:?} with budget {max}");
+        }
+    }
+
+    #[test]
+    fn inline_and_worker_serve_every_request_exactly_once() {
+        const N: u16 = 1000;
+        let mem =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000 + 0x1000 * 1024)]).unwrap();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 2048);
+        let mut queue = vq.create_queue();
+        queue.set_event_idx(true);
+        let sq = Arc::new(SharedQueue::new(
+            queue,
+            Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
+        ));
+        let ctx = context(&mem);
+        let inline = Arc::new(InlineQueues::new(16, Duration::ZERO));
+        inline.activate(ctx.clone(), vec![None, Some(sq.clone())]);
+        let stop = EventFd::new(EFD_NONBLOCK).unwrap();
+        let worker = FsWorker::new(sq.clone(), ctx, stop.try_clone().unwrap(), true).run();
+        // Kicks go to whichever of four vCPU threads is free; one the inline path declines goes
+        // to the worker's eventfd, as the MMIO bus does.
+        let (kick, kicks) = crossbeam_channel::unbounded::<()>();
+        let vcpus: Vec<_> = (0..4)
+            .map(|_| {
+                let (kicks, inline, sq) = (kicks.clone(), inline.clone(), sq.clone());
+                thread::spawn(move || {
+                    for () in kicks {
+                        if !inline.notify(1) {
+                            sq.evt.write(1).unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for old in 0..N {
+            add_requests(&mem, &vq, 1);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            // vring_need_event() for one new request.
+            if vq.used.event.get() == old {
+                kick.send(()).unwrap();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while vq.used.idx.get() != N && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(kick);
+        vcpus.into_iter().for_each(|t| t.join().unwrap());
+        stop.write(1).unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(vq.used.idx.get(), N);
+        let mut heads: Vec<u32> = (0..N).map(|i| vq.used.ring[i as usize].get().id).collect();
+        heads.sort_unstable();
+        assert_eq!(heads, (0..u32::from(N)).map(|i| 2 * i).collect::<Vec<_>>());
     }
 
     #[test]
