@@ -166,7 +166,7 @@ impl FsContext {
 /// serving the same queue, at most `KRUN_FS_INLINE_MAX` requests per notification.
 ///
 /// `KRUN_FS_INLINE=1` does so only for a queue that has been idle for longer than the worker's poll
-/// window: a request that follows the previous one more closely goes to the worker, which then polls
+/// window (or `KRUN_FS_INLINE_IDLE_US`): a request that follows the previous one more closely goes to the worker, which then polls
 /// for the rest of the burst. Serving on the vCPU adds the request's service time to the guest's
 /// MMIO exit, which a polling worker overlaps with it; it saves the wakeup of a sleeping worker.
 /// `KRUN_FS_INLINE=2` serves every notification inline.
@@ -184,8 +184,12 @@ impl InlineQueues {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_INLINE_MAX);
+        let idle = std::env::var("KRUN_FS_INLINE_IDLE_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(POLL_TIME, Duration::from_micros);
         match std::env::var("KRUN_FS_INLINE").as_deref() {
-            Ok("1") => Self::new(max, POLL_TIME),
+            Ok("1") => Self::new(max, idle),
             Ok("2") => Self::new(max, Duration::ZERO),
             _ => Self::new(0, Duration::ZERO),
         }
