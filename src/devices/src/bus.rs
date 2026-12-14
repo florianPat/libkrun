@@ -73,14 +73,14 @@ impl PartialOrd for BusRange {
     }
 }
 
-/// A device container for routing reads and writes over some address space.
-///
-/// This doesn't have any restrictions on what kind of device or address space this applies to. The
-/// only restriction is that no two devices can overlap in this address space.
 /// Handles a guest write to one register without taking the owning device's lock; returns false
 /// to leave the write to the device.
 pub type FastWrite = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
+/// A device container for routing reads and writes over some address space.
+///
+/// This doesn't have any restrictions on what kind of device or address space this applies to. The
+/// only restriction is that no two devices can overlap in this address space.
 #[derive(Clone, Default)]
 pub struct Bus {
     devices: BTreeMap<BusRange, Arc<Mutex<dyn BusDevice>>>,

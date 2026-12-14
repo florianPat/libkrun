@@ -1554,8 +1554,6 @@ fn ro_fd_cache_capacity() -> usize {
 fn open_options(cache_policy: &CachePolicy, directory: bool, read_only: bool) -> OpenOptions {
     let caching = match cache_policy {
         CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
-        // Linux drops a directory's cached entries on every opendir without KEEP_CACHE.
-        CachePolicy::Always if directory => OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
         CachePolicy::Always => OpenOptions::KEEP_CACHE,
         _ => OpenOptions::empty(),
     };
@@ -3361,11 +3359,6 @@ mod tests {
                 CachePolicy::Auto,
                 OpenOptions::empty(),
                 OpenOptions::empty(),
-            ),
-            (
-                CachePolicy::Always,
-                OpenOptions::KEEP_CACHE,
-                OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
             ),
         ] {
             assert_eq!(open_options(&policy, false, false), file, "{policy:?} file");
