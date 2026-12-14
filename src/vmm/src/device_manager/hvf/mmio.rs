@@ -115,6 +115,10 @@ impl MMIODeviceManager {
 
         mmio_device.set_irq_line(self.irq);
 
+        if let Some(handler) = mmio_device.queue_notify_fast_write() {
+            let addr = self.mmio_base + u64::from(devices::virtio::NOTIFY_REG_OFFSET);
+            self.bus.insert_fast_write(addr, handler);
+        }
         self.bus
             .insert(Arc::new(Mutex::new(mmio_device)), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
