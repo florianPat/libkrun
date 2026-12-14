@@ -793,18 +793,20 @@ impl PassthroughFs {
         }
     }
 
-    /// The inode the guest knows for a host path, if any.
-    pub fn known_inode(&self, path: &Path) -> Option<Inode> {
+    /// What is at a host path: `None` if nothing, else the inode the guest knows it by, if any.
+    pub fn host_inode(&self, path: &Path) -> Option<Option<Inode>> {
         let st = std::fs::symlink_metadata(path).ok()?;
         let altkey = InodeAltKey {
             ino: st.ino(),
             dev: st.dev() as i32,
         };
-        self.inodes
-            .read()
-            .unwrap()
-            .get_alt(&altkey)
-            .map(|d| d.inode)
+        Some(
+            self.inodes
+                .read()
+                .unwrap()
+                .get_alt(&altkey)
+                .map(|d| d.inode),
+        )
     }
 
     /// The inodes whose cached data INC_EPOCH leaves alone, each once: the files the guest holds

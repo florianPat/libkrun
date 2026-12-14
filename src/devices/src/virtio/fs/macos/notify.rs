@@ -6,6 +6,10 @@
 //! there, and the agent hands each message to the guest's virtio-fs connection. Changes the guest
 //! makes through this process are not reported back (`IgnoreSelf`).
 //!
+//! After the invalidations of a change in a directory the guest knows comes a private message for
+//! the guest module (`FSNOTIFY`), which raises the inotify event the change would have raised in
+//! the guest, so file watchers in the guest see host edits. Lost events raise none.
+//!
 //! Long attribute and entry timeouts are only safe while an agent is connected, so the file system
 //! caps them at one second whenever none is.
 
@@ -33,7 +37,20 @@ const USER_DROPPED: u32 = 0x2;
 const KERNEL_DROPPED: u32 = 0x4;
 const ITEM_CREATED: u32 = 0x100;
 const ITEM_REMOVED: u32 = 0x200;
+const ITEM_INODE_META_MOD: u32 = 0x400;
 const ITEM_RENAMED: u32 = 0x800;
+const ITEM_MODIFIED: u32 = 0x1000;
+const ITEM_CHANGE_OWNER: u32 = 0x4000;
+const ITEM_IS_DIR: u32 = 0x20000;
+
+// Not a FUSE code: the guest module handles it itself. Body: parent and child node ids (child 0
+// for none), inotify mask, name length, then the name and a NUL.
+const FSNOTIFY: i32 = 1000;
+const IN_MODIFY: u32 = 0x2;
+const IN_ATTRIB: u32 = 0x4;
+const IN_CREATE: u32 = 0x100;
+const IN_DELETE: u32 = 0x200;
+const IN_ISDIR: u32 = 0x4000_0000;
 
 const CREATE_FLAG_NO_DEFER: u32 = 0x2;
 const CREATE_FLAG_IGNORE_SELF: u32 = 0x8;
@@ -241,7 +258,7 @@ extern "C" fn on_events(
         let path = Path::new(std::ffi::OsStr::from_bytes(
             unsafe { CStr::from_ptr(path) }.to_bytes(),
         ));
-        for message in changes(path, flags, |p| fs.known_inode(p), || fs.epoch_survivors()) {
+        for message in changes(path, flags, |p| fs.host_inode(p), || fs.epoch_survivors()) {
             if seen.insert(message.clone()) {
                 messages.extend_from_slice(&message);
             }
@@ -255,12 +272,12 @@ extern "C" fn on_events(
     notifier.send(fs, &mut guest, &messages);
 }
 
-/// The notifications one FSEvents event needs, for the inodes `known` maps host paths to and the
-/// inodes INC_EPOCH does not reach (`survivors`).
+/// The notifications one FSEvents event needs, for what `host` finds at a path (see
+/// `PassthroughFs::host_inode`) and the inodes INC_EPOCH does not reach (`survivors`).
 fn changes<I: IntoIterator<Item = u64>>(
     path: &Path,
     flags: u32,
-    known: impl Fn(&Path) -> Option<u64>,
+    host: impl Fn(&Path) -> Option<Option<u64>>,
     survivors: impl FnOnce() -> I,
 ) -> Vec<Vec<u8>> {
     if flags & (MUST_SCAN_SUB_DIRS | USER_DROPPED | KERNEL_DROPPED) != 0 {
@@ -268,18 +285,58 @@ fn changes<I: IntoIterator<Item = u64>>(
     }
 
     let mut out = Vec::new();
-    if flags & (ITEM_CREATED | ITEM_REMOVED | ITEM_RENAMED) != 0 {
-        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-            if let Some(parent) = known(parent) {
-                out.push(inval_entry(parent, name.as_bytes()));
-                out.push(inval_inode(parent));
-            }
+    let parent = path
+        .parent()
+        .zip(path.file_name())
+        .and_then(|(parent, name)| Some((host(parent)??, name.as_bytes())));
+    let this = host(path);
+    if let Some((parent, name)) = parent {
+        if flags & (ITEM_CREATED | ITEM_REMOVED | ITEM_RENAMED) != 0 {
+            out.push(inval_entry(parent, name));
+            out.push(inval_inode(parent));
         }
     }
-    if let Some(inode) = known(path) {
+    if let Some(Some(inode)) = this {
         out.push(inval_inode(inode));
     }
+    if let Some((parent, name)) = parent {
+        let mask = watch_mask(flags, this);
+        if mask != 0 {
+            out.push(fsnotify(parent, this.flatten().unwrap_or(0), mask, name));
+        }
+    }
     out
+}
+
+/// The inotify events for a change with these FSEvents `flags`, which accumulate over a latency
+/// window (a new file that was then written reports Created|Modified), so what is at the path now
+/// decides: a name that is gone was deleted, a renamed one that is there, or a new one whose inode
+/// the guest does not know, was created, anything else was modified. A created file with content,
+/// or one renamed over a name (an atomic save), is also modified, as a local write would report
+/// it; watchers that already track the name only react to that.
+fn watch_mask(flags: u32, this: Option<Option<u64>>) -> u32 {
+    let file = flags & ITEM_IS_DIR == 0;
+    let mask = match this {
+        None => IN_DELETE,
+        Some(known)
+            if flags & ITEM_RENAMED != 0 || (known.is_none() && flags & ITEM_CREATED != 0) =>
+        {
+            if file && flags & (ITEM_MODIFIED | ITEM_RENAMED) != 0 {
+                IN_CREATE | IN_MODIFY
+            } else {
+                IN_CREATE
+            }
+        }
+        Some(_) if flags & ITEM_MODIFIED != 0 => IN_MODIFY,
+        Some(_) if flags & (ITEM_INODE_META_MOD | ITEM_CHANGE_OWNER) != 0 => IN_ATTRIB,
+        Some(_) if flags & (ITEM_CREATED | ITEM_REMOVED) != 0 => IN_MODIFY,
+        Some(_) => return 0,
+    };
+    if file {
+        mask
+    } else {
+        mask | IN_ISDIR
+    }
 }
 
 /// Drops everything the guest may have cached about the share. INC_EPOCH alone only drops names: an
@@ -318,10 +375,25 @@ fn inval_entry(parent: u64, name: &[u8]) -> Vec<u8> {
     message(NotifyOpcode::InvalEntry, body.as_slice(), &name)
 }
 
+fn fsnotify(parent: u64, child: u64, mask: u32, name: &[u8]) -> Vec<u8> {
+    let body = [
+        &parent.to_le_bytes()[..],
+        &child.to_le_bytes(),
+        &mask.to_le_bytes(),
+        &(name.len() as u32).to_le_bytes(),
+    ]
+    .concat();
+    message_code(FSNOTIFY, &body, &[name, b"\0"].concat())
+}
+
 fn message(opcode: NotifyOpcode, body: &[u8], tail: &[u8]) -> Vec<u8> {
+    message_code(opcode as i32, body, tail)
+}
+
+fn message_code(code: i32, body: &[u8], tail: &[u8]) -> Vec<u8> {
     let header = OutHeader {
         len: (size_of::<OutHeader>() + body.len() + tail.len()) as u32,
-        error: opcode as i32,
+        error: code,
         unique: 0,
     };
     [header.as_slice(), body, tail].concat()
@@ -351,19 +423,77 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_new_name_invalidates_its_known_parent_only() {
-        let known = |p: &Path| (p == Path::new("/r/dir")).then_some(5);
-        let out = changes(Path::new("/r/dir/new"), ITEM_CREATED, known, Vec::new);
-        assert_eq!(out, vec![inval_entry(5, b"new"), inval_inode(5)]);
+    // A host with the directory /r/dir (known as 5), the file /r/dir/file (known as 3), and the
+    // given other paths, which the guest does not know.
+    fn host<'a>(others: &'a [&str]) -> impl Fn(&Path) -> Option<Option<u64>> + 'a {
+        move |p: &Path| match p.to_str().unwrap() {
+            "/r/dir" => Some(Some(5)),
+            "/r/dir/file" => Some(Some(3)),
+            p if others.contains(&p) => Some(None),
+            _ => None,
+        }
     }
 
     #[test]
-    fn a_modified_file_invalidates_itself() {
-        let known = |p: &Path| (p == Path::new("/r/file")).then_some(3);
-        let out = changes(Path::new("/r/file"), 0x1000, known, Vec::new);
-        assert_eq!(out, vec![inval_inode(3)]);
-        assert!(changes(Path::new("/r/other"), 0x1000, known, Vec::new).is_empty());
+    fn a_new_name_invalidates_its_known_parent_and_raises_create() {
+        let out = changes(
+            Path::new("/r/dir/new"),
+            ITEM_CREATED | ITEM_MODIFIED,
+            host(&["/r/dir/new"]),
+            Vec::new,
+        );
+        let want = [
+            inval_entry(5, b"new"),
+            inval_inode(5),
+            fsnotify(5, 0, IN_CREATE | IN_MODIFY, b"new"),
+        ];
+        assert_eq!(out, want);
+        let out = changes(Path::new("/r/x/new"), ITEM_CREATED, host(&[]), Vec::new);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_modified_file_invalidates_itself_and_raises_modify() {
+        let out = changes(Path::new("/r/dir/file"), ITEM_MODIFIED, host(&[]), Vec::new);
+        assert_eq!(
+            out,
+            vec![inval_inode(3), fsnotify(5, 3, IN_MODIFY, b"file")]
+        );
+    }
+
+    #[test]
+    fn watch_masks_follow_what_is_at_the_path_now() {
+        let all = ITEM_CREATED | ITEM_REMOVED | ITEM_MODIFIED;
+        assert_eq!(watch_mask(all, None), IN_DELETE);
+        assert_eq!(watch_mask(all, Some(None)), IN_CREATE | IN_MODIFY);
+        assert_eq!(watch_mask(ITEM_CREATED, Some(None)), IN_CREATE);
+        assert_eq!(watch_mask(all, Some(Some(3))), IN_MODIFY);
+        assert_eq!(watch_mask(ITEM_RENAMED, Some(None)), IN_CREATE | IN_MODIFY);
+        assert_eq!(
+            watch_mask(ITEM_RENAMED, Some(Some(3))),
+            IN_CREATE | IN_MODIFY
+        );
+        assert_eq!(watch_mask(ITEM_MODIFIED, Some(None)), IN_MODIFY);
+        assert_eq!(watch_mask(ITEM_INODE_META_MOD, Some(Some(3))), IN_ATTRIB);
+        let dir = ITEM_CREATED | ITEM_IS_DIR;
+        assert_eq!(watch_mask(dir, Some(None)), IN_CREATE | IN_ISDIR);
+        assert_eq!(watch_mask(0x8000, Some(Some(3))), 0);
+    }
+
+    #[test]
+    fn fsnotify_messages_carry_ids_mask_and_name() {
+        let m = fsnotify(5, 3, IN_MODIFY, b"file");
+        assert_eq!(header(&m), (m.len() as u32, FSNOTIFY, 0));
+        assert_eq!(m.len(), 16 + 24 + 5);
+        let body = &m[16..];
+        assert_eq!(u64::from_le_bytes(body[..8].try_into().unwrap()), 5);
+        assert_eq!(u64::from_le_bytes(body[8..16].try_into().unwrap()), 3);
+        assert_eq!(
+            u32::from_le_bytes(body[16..20].try_into().unwrap()),
+            IN_MODIFY
+        );
+        assert_eq!(u32::from_le_bytes(body[20..24].try_into().unwrap()), 4);
+        assert_eq!(&body[24..], b"file\0");
     }
 
     #[test]
@@ -424,14 +554,14 @@ mod tests {
 
     #[test]
     fn dropped_events_invalidate_everything_at_once() {
-        let out = changes(Path::new("/r"), KERNEL_DROPPED, |_| Some(1), Vec::new);
+        let out = changes(Path::new("/r"), KERNEL_DROPPED, |_| Some(Some(1)), Vec::new);
         assert_eq!(out, vec![inc_epoch()]);
         assert_eq!(header(&out[0]), (16, NotifyOpcode::IncEpoch as i32, 0));
     }
 
     #[test]
     fn dropped_events_also_invalidate_open_files_only() {
-        let out = changes(Path::new("/r"), USER_DROPPED, |_| Some(1), || [4, 9]);
+        let out = changes(Path::new("/r"), USER_DROPPED, |_| Some(Some(1)), || [4, 9]);
         assert_eq!(out, vec![inc_epoch(), inval_inode(4), inval_inode(9)]);
         let (len, code, _) = header(&out[1]);
         assert_eq!(
