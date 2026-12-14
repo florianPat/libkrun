@@ -287,12 +287,15 @@ impl VirtioDevice for Fs {
             self.inline.activate(ctx.clone(), inline);
         }
 
-        // The first worker serves the high priority queue and the first request queue, every
-        // further worker one more request queue.
-        let mut queues = queues.into_iter();
-        let first: Vec<Arc<SharedQueue>> = queues.by_ref().take(2).collect();
-        for group in std::iter::once(first).chain(queues.map(|q| vec![q])) {
-            let worker = FsWorker::new(group, ctx.clone(), self.worker_stopfd.try_clone().unwrap());
+        // One worker per queue. The high priority queue's worker does not poll: its FORGETs come
+        // in bursts of their own and must not wait behind a busy request queue.
+        for (index, queue) in queues.into_iter().enumerate() {
+            let worker = FsWorker::new(
+                queue,
+                ctx.clone(),
+                self.worker_stopfd.try_clone().unwrap(),
+                index > 0,
+            );
             self.worker_threads.push(worker.run());
         }
 
