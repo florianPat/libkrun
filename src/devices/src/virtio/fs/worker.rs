@@ -149,28 +149,24 @@ impl FsContext {
                 return (served, true);
             }
             served += 1;
-            let reader = Reader::new(&self.mem, head.clone())
-                .map_err(FsError::QueueReader)
-                .unwrap();
-            let writer = Writer::new(&self.mem, head.clone())
-                .map_err(FsError::QueueWriter)
-                .unwrap();
-
-            let len = match self.server.handle_message(
-                reader,
-                writer,
-                self.allow_idmap,
-                &self.shm_region,
-                &self.exit_code,
-                #[cfg(target_os = "macos")]
-                &self.map_sender,
-            ) {
-                Ok(len) => len,
-                Err(e) => {
-                    error!("error handling message: {e:?}");
-                    0
-                }
+            let reader = Reader::new(&self.mem, head.clone()).map_err(FsError::QueueReader);
+            let writer = Writer::new(&self.mem, head.clone()).map_err(FsError::QueueWriter);
+            let result = match (reader, writer) {
+                (Ok(reader), Ok(writer)) => self.server.handle_message(
+                    reader,
+                    writer,
+                    self.allow_idmap,
+                    &self.shm_region,
+                    &self.exit_code,
+                    #[cfg(target_os = "macos")]
+                    &self.map_sender,
+                ),
+                (Err(e), _) | (_, Err(e)) => Err(e),
             };
+            let len = result.unwrap_or_else(|e| {
+                error!("error handling message: {e:?}");
+                0
+            });
 
             if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
                 error!("failed to add used elements to the queue: {e:?}");
@@ -307,7 +303,9 @@ impl InlineQueues {
             if !queue.enable_notification(&ctx.mem).unwrap() {
                 return true;
             }
-            if budget == 0 || deferred {
+            // Nothing served from a ring that is not empty (a bad head index, or a request that
+            // came in just now) must not spin on the vCPU.
+            if budget == 0 || deferred || served == 0 {
                 drop(queue);
                 let _ = sq.evt.write(1);
                 return true;
@@ -595,6 +593,29 @@ mod tests {
         assert!(inline.notify(1));
         assert_eq!(vq.used.idx.get(), 1);
         assert_eq!(sq.evt.read().unwrap(), 1);
+    }
+
+    #[test]
+    fn inline_hands_a_bad_head_index_to_the_worker() {
+        let mem = mem();
+        let (vq, sq, inline) = setup(&mem, 16, Duration::ZERO);
+        vq.avail.ring[0].set(99);
+        vq.avail.idx.set(1);
+        assert!(inline.notify(1));
+        assert_eq!(vq.used.idx.get(), 0);
+        assert_eq!(sq.evt.read().unwrap(), 1);
+    }
+
+    #[test]
+    fn inline_completes_a_request_with_bad_buffers_empty() {
+        let mem = mem();
+        let (vq, _sq, inline) = setup(&mem, 16, Duration::ZERO);
+        add_requests(&mem, &vq, 2);
+        vq.dtable[1].set(0x10_0000, 0x400, VIRTQ_DESC_F_WRITE, 0);
+        assert!(inline.notify(1));
+        assert_eq!(vq.used.idx.get(), 2);
+        assert_eq!(vq.used.ring[0].get().len, 0);
+        assert!(vq.used.ring[1].get().len > 0);
     }
 
     #[test]
