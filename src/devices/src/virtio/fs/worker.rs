@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
-use vm_memory::GuestMemoryMmap;
+use vm_memory::{Bytes, GuestMemoryMmap};
 
-use super::super::{FsError, Queue};
+use super::super::{DescriptorChain, FsError, Queue};
 use super::augment_fs::AugmentFs;
 use super::descriptor_utils::{Reader, Writer};
+use super::fuse::{InHeader, Opcode};
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
@@ -119,13 +120,18 @@ pub struct FsContext {
 }
 
 impl FsContext {
-    /// Serves up to `limit` requests from `queue` and returns how many it served.
-    fn process_queue(&self, queue: &mut Queue, limit: usize) -> usize {
+    /// Serves up to `limit` requests from `queue` and returns how many it served. With `inline`, it
+    /// stops before a request that should not hold up a vCPU and also returns true.
+    fn process_queue(&self, queue: &mut Queue, limit: usize, inline: bool) -> (usize, bool) {
         let mut served = 0;
         while served < limit {
             let Some(head) = queue.pop(&self.mem) else {
                 break;
             };
+            if inline && !serve_inline(&self.mem, &head) {
+                queue.undo_pop();
+                return (served, true);
+            }
             served += 1;
             let reader = Reader::new(&self.mem, head.clone())
                 .map_err(FsError::QueueReader)
@@ -158,8 +164,37 @@ impl FsContext {
                 self.interrupt.signal_used_queue();
             }
         }
-        served
+        (served, false)
     }
+}
+
+/// Whether a vCPU should serve this request itself. The guest sends asynchronous requests (RELEASE,
+/// readahead READ) while holding a spinlock that its other vCPUs then spin on, and data, sync and
+/// lock requests take long; those go to the worker, as do requests the guest does not poll for.
+fn serve_inline(mem: &GuestMemoryMmap, head: &DescriptorChain) -> bool {
+    if (head.len as usize) < std::mem::size_of::<InHeader>() {
+        return true;
+    }
+    let Ok(h) = mem.read_obj::<InHeader>(head.addr) else {
+        return true;
+    };
+    ![
+        Opcode::Read,
+        Opcode::Release,
+        Opcode::Releasedir,
+        Opcode::Fsync,
+        Opcode::Fsyncdir,
+        Opcode::Setlkw,
+        Opcode::Fallocate,
+        Opcode::CopyFileRange,
+        Opcode::SetupMapping,
+        Opcode::RemoveMapping,
+        Opcode::Forget,
+        Opcode::BatchForget,
+        Opcode::Interrupt,
+    ]
+    .iter()
+    .any(|&op| op as u32 == h.opcode)
 }
 
 /// Serves request queues on the vCPU thread that notified them, as long as no other thread is
@@ -239,12 +274,13 @@ impl InlineQueues {
         let mut budget = self.max;
         loop {
             queue.disable_notification(&ctx.mem).unwrap();
-            budget -= ctx.process_queue(&mut queue, budget);
+            let (served, deferred) = ctx.process_queue(&mut queue, budget, true);
+            budget -= served;
             sq.mark_served();
             if !queue.enable_notification(&ctx.mem).unwrap() {
                 return true;
             }
-            if budget == 0 {
+            if budget == 0 || deferred {
                 drop(queue);
                 let _ = sq.evt.write(1);
                 return true;
@@ -369,7 +405,7 @@ impl FsWorker {
         loop {
             queue.disable_notification(mem).unwrap();
 
-            self.ctx.process_queue(&mut queue, usize::MAX);
+            self.ctx.process_queue(&mut queue, usize::MAX, false);
             self.poll_queue(&mut queue);
 
             if !queue.enable_notification(mem).unwrap() {
@@ -386,7 +422,7 @@ impl FsWorker {
                 std::hint::spin_loop();
                 continue;
             }
-            self.ctx.process_queue(queue, usize::MAX);
+            self.ctx.process_queue(queue, usize::MAX, false);
             deadline = Instant::now() + POLL_TIME;
         }
     }
@@ -395,9 +431,9 @@ impl FsWorker {
 #[cfg(test)]
 mod tests {
     use utils::eventfd::EFD_NONBLOCK;
-    use vm_memory::{Bytes, GuestAddress};
+    use vm_memory::GuestAddress;
 
-    use super::super::fuse::{InHeader, Opcode};
+    use super::super::fuse::Opcode;
     use super::*;
     use crate::legacy::DummyIrqChip;
     use crate::virtio::queue::tests::VirtQueue;
@@ -428,11 +464,15 @@ mod tests {
 
     /// Queues `n` STATFS requests (header only) the way the guest does.
     fn add_requests(mem: &GuestMemoryMmap, vq: &VirtQueue, n: u16) {
-        for i in 0..n {
+        add_ops(mem, vq, &vec![Opcode::Statfs; n.into()]);
+    }
+
+    fn add_ops(mem: &GuestMemoryMmap, vq: &VirtQueue, ops: &[Opcode]) {
+        for (op, i) in ops.iter().zip(vq.avail.idx.get()..) {
             let (d, buf) = (2 * i, 0x10000 + u64::from(i) * 0x1000);
             let hdr = InHeader {
                 len: std::mem::size_of::<InHeader>() as u32,
-                opcode: Opcode::Statfs as u32,
+                opcode: *op as u32,
                 unique: u64::from(i) + 1,
                 ..Default::default()
             };
@@ -487,6 +527,21 @@ mod tests {
         // Right after the previous request.
         assert!(!inline.notify(1));
         assert_eq!(vq.used.idx.get(), 1);
+    }
+
+    #[test]
+    fn inline_leaves_asynchronous_requests_to_the_worker() {
+        let mem = mem();
+        let (vq, sq, inline) = setup(&mem, 16, Duration::ZERO);
+        add_ops(
+            &mem,
+            &vq,
+            &[Opcode::Statfs, Opcode::Release, Opcode::Statfs],
+        );
+        assert!(inline.notify(1));
+        assert_eq!(vq.used.idx.get(), 1);
+        assert_eq!(sq.evt.read().unwrap(), 1);
+        assert_eq!(sq.queue.lock().unwrap().len(&mem), 2);
     }
 
     #[test]
