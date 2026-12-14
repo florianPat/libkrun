@@ -245,14 +245,21 @@ impl VirtioDevice for Fs {
             ActivateError::BadActivate
         })?;
 
+        // One socket for the process: a second device would take it over, so later and read-only
+        // devices keep their capped timeouts.
         #[cfg(target_os = "macos")]
-        if let (Ok(socket), Some(cfg)) = (
+        if let (Ok(socket), Some(cfg), false) = (
             std::env::var("KRUN_FS_NOTIFY_SOCKET"),
             self.passthrough_cfg.as_ref(),
+            self.read_only,
         ) {
-            if let Err(e) = super::macos::notify::start(server.clone(), &cfg.root_dir, &socket) {
-                error!("virtio_fs: host change notifications are off: {e}");
-            }
+            static NOTIFIER: std::sync::Once = std::sync::Once::new();
+            NOTIFIER.call_once(|| {
+                if let Err(e) = super::macos::notify::start(server.clone(), &cfg.root_dir, &socket)
+                {
+                    error!("virtio_fs: host change notifications are off: {e}");
+                }
+            });
         }
 
         let ctx = Arc::new(FsContext {
