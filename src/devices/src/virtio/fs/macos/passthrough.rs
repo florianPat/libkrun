@@ -940,13 +940,31 @@ impl PassthroughFs {
         Ok((st, self.cfg.attr_timeout))
     }
 
-    fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
-        let fd =
-            unsafe { libc::openat(parent_fd, name.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+    /// An fd that keeps the inode at `path` usable once an unlink or rename drops its last link,
+    /// after which its volfs path no longer resolves (closed in `forget_one`). The guest can only
+    /// reach an unlinked file through a handle it holds open, so a file is kept as a dup of that
+    /// handle's fd, which spares a host open() on every unlink; a directory is opened, since a
+    /// guest process may still sit in it.
+    fn keep_unlinked(&self, path: &CStr) -> Option<RawFd> {
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } < 0 {
+            return None;
         }
-        Ok(fd)
+        let st = unsafe { st.assume_init() };
+        let fd = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            unsafe { libc::open(path.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC) }
+        } else {
+            let altkey = InodeAltKey {
+                ino: st.st_ino,
+                dev: st.st_dev,
+            };
+            let inode = self.inodes.read().unwrap().get_alt(&altkey)?.inode;
+            let handles = self.handles.read().unwrap();
+            let open = handles.values().find(|hd| hd.inode == inode)?;
+            let fd = open.file.read().unwrap().as_raw_fd();
+            unsafe { libc::dup(fd) }
+        };
+        (fd >= 0).then_some(fd)
     }
 
     fn store_unlinked_fd(&self, ctx: &Context, unlinked_fd: RawFd) -> io::Result<bool> {
@@ -983,42 +1001,12 @@ impl PassthroughFs {
         name: &CStr,
         flags: libc::c_int,
     ) -> io::Result<()> {
-        let ihandle = self.inode_to_handle(parent, true)?;
-
-        let (fd, close_fd) = match ihandle {
-            InodeHandle::Path(c_path) => unsafe {
-                (
-                    libc::open(c_path.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC),
-                    true,
-                )
-            },
-            InodeHandle::Fd(fd) => (fd, false),
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // After unlinking this inode, we can't keep relying on getting a "/.vol/..." path
-        // to operate on it. Before unlinking the inode, grab a file descriptor so we can
-        // still operate on it. This one will be closed on "forget_one".
-        let unlinked_fd = match self.grab_unlinked_fd(fd, name) {
-            Ok(fd) => Some(fd),
-            Err(err) => {
-                warn!(
-                    "Couldn't grab a file descriptor for file \"{}\": {err}",
-                    name.to_string_lossy()
-                );
-                None
-            }
-        };
+        let c_path = self.name_to_path(parent, name)?;
+        let unlinked_fd = self.keep_unlinked(&c_path);
 
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe { libc::unlinkat(fd, name.as_ptr(), flags) };
+        let res = unsafe { libc::unlinkat(libc::AT_FDCWD, c_path.as_ptr(), flags) };
         let err = io::Error::last_os_error();
-
-        if close_fd {
-            unsafe { libc::close(fd) };
-        }
 
         if res == 0 {
             if let Some(unlinked_fd) = unlinked_fd {
@@ -2046,22 +2034,7 @@ impl FileSystem for PassthroughFs {
             & (bindings::LINUX_RENAME_EXCHANGE | bindings::LINUX_RENAME_NOREPLACE)
             == 0
         {
-            match self.inode_to_handle(newdir, true) {
-                Ok(InodeHandle::Path(newdir_cpath)) => {
-                    let newdir_fd = unsafe {
-                        libc::open(newdir_cpath.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    };
-                    if newdir_fd < 0 {
-                        None
-                    } else {
-                        let grabbed = self.grab_unlinked_fd(newdir_fd, newname).ok();
-                        unsafe { libc::close(newdir_fd) };
-                        grabbed
-                    }
-                }
-                Ok(InodeHandle::Fd(newdir_fd)) => self.grab_unlinked_fd(newdir_fd, newname).ok(),
-                Err(_) => None,
-            }
+            self.keep_unlinked(&new_cpath)
         } else {
             None
         };
@@ -2113,9 +2086,6 @@ impl FileSystem for PassthroughFs {
                     unsafe { libc::close(fd) };
                 }
             }
-
-            let entry = self.lookup(ctx, newdir, newname)?;
-            self.forget(ctx, entry.inode, 1);
 
             Ok(())
         } else {
@@ -2855,5 +2825,84 @@ impl FileSystem for PassthroughFs {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CTX: Context = Context {
+        uid: 0,
+        gid: 0,
+        pid: 0,
+    };
+
+    fn share(name: &str, files: &[&str]) -> (PassthroughFs, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("libkrun-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in files {
+            std::fs::write(dir.join(f), f.as_bytes()).unwrap();
+        }
+        let cfg = Config {
+            root_dir: dir.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        (fs, dir)
+    }
+
+    fn kept_fd(fs: &PassthroughFs, inode: Inode) -> i64 {
+        fs.inodes
+            .read()
+            .unwrap()
+            .get(&inode)
+            .unwrap()
+            .unlinked_fd
+            .load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn unlink_keeps_only_files_the_guest_holds_open() {
+        let (fs, dir) = share("unlink", &["open", "closed"]);
+        let open = fs.lookup(CTX, fuse::ROOT_ID, c"open").unwrap().inode;
+        let closed = fs.lookup(CTX, fuse::ROOT_ID, c"closed").unwrap().inode;
+        fs.open(CTX, open, false, libc::O_RDONLY as u32).unwrap();
+
+        fs.unlink(CTX, fuse::ROOT_ID, c"open").unwrap();
+        fs.unlink(CTX, fuse::ROOT_ID, c"closed").unwrap();
+        assert!(!dir.join("open").exists() && !dir.join("closed").exists());
+
+        assert!(kept_fd(&fs, open) >= 0);
+        assert_eq!(fs.getattr(CTX, open, None).unwrap().0.st_size, 4);
+        assert_eq!(kept_fd(&fs, closed), -1);
+        assert!(fs.getattr(CTX, closed, None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rename_over_an_open_file_keeps_it_usable() {
+        let (fs, dir) = share("rename", &["target", "new"]);
+        let target = fs.lookup(CTX, fuse::ROOT_ID, c"target").unwrap().inode;
+        let new = fs.lookup(CTX, fuse::ROOT_ID, c"new").unwrap().inode;
+        fs.open(CTX, target, false, libc::O_RDONLY as u32).unwrap();
+
+        fs.rename(CTX, fuse::ROOT_ID, c"new", fuse::ROOT_ID, c"target", 0)
+            .unwrap();
+
+        assert_eq!(fs.getattr(CTX, target, None).unwrap().0.st_size, 6);
+        assert_eq!(fs.getattr(CTX, new, None).unwrap().0.st_size, 3);
+        let refcount = fs
+            .inodes
+            .read()
+            .unwrap()
+            .get(&new)
+            .unwrap()
+            .refcount
+            .load(Ordering::Relaxed);
+        assert_eq!(refcount, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
