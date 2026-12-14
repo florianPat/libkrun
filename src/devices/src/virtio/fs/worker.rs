@@ -305,9 +305,10 @@ const DEFAULT_INLINE_MAX: usize = 16;
 const DEFAULT_INLINE_IDLE: Duration = Duration::from_micros(10);
 
 pub struct FsWorker {
-    queues: Vec<Arc<SharedQueue>>,
+    queue: Arc<SharedQueue>,
     ctx: Arc<FsContext>,
     stop_fd: EventFd,
+    poll: bool,
 }
 
 impl FsWorker {
@@ -344,11 +345,13 @@ impl FsWorker {
         Ok(Arc::new(server))
     }
 
-    pub fn new(queues: Vec<Arc<SharedQueue>>, ctx: Arc<FsContext>, stop_fd: EventFd) -> Self {
+    /// A worker for `queue`; with `poll` it keeps polling the queue for a while after each burst.
+    pub fn new(queue: Arc<SharedQueue>, ctx: Arc<FsContext>, stop_fd: EventFd, poll: bool) -> Self {
         Self {
-            queues,
+            queue,
             ctx,
             stop_fd,
+            poll,
         }
     }
 
@@ -364,13 +367,11 @@ impl FsWorker {
 
         let epoll = Epoll::new().unwrap();
 
-        for (index, sq) in self.queues.iter().enumerate() {
-            let _ = epoll.ctl(
-                ControlOperation::Add,
-                sq.evt.as_raw_fd(),
-                &EpollEvent::new(EventSet::IN, index as u64),
-            );
-        }
+        let _ = epoll.ctl(
+            ControlOperation::Add,
+            self.queue.evt.as_raw_fd(),
+            &EpollEvent::new(EventSet::IN, 0),
+        );
         let _ = epoll.ctl(
             ControlOperation::Add,
             stop_ev_fd,
@@ -389,9 +390,7 @@ impl FsWorker {
                                 debug!("stopping worker thread");
                                 return;
                             }
-                            (EventSet::IN, index) if (index as usize) < self.queues.len() => {
-                                self.handle_event(index as usize);
-                            }
+                            (EventSet::IN, 0) => self.handle_event(),
                             (_, data) => {
                                 log::warn!("Received unknown event: {event_set:?} for {data}");
                             }
@@ -405,9 +404,8 @@ impl FsWorker {
         }
     }
 
-    fn handle_event(&mut self, queue_index: usize) {
-        debug!("Fs: queue event: {queue_index}");
-        let sq = &self.queues[queue_index];
+    fn handle_event(&mut self) {
+        let sq = &self.queue;
         if let Err(e) = sq.evt.read() {
             error!("Failed to get queue event: {e:?}");
         }
@@ -418,7 +416,9 @@ impl FsWorker {
             queue.disable_notification(mem).unwrap();
 
             self.ctx.process_queue(&mut queue, usize::MAX, false);
-            self.poll_queue(&mut queue);
+            if self.poll {
+                self.poll_queue(&mut queue);
+            }
 
             if !queue.enable_notification(mem).unwrap() {
                 break;
