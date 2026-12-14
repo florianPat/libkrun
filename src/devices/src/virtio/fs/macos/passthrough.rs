@@ -1523,8 +1523,36 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
     }
 }
 
+// Looking up a missing extended attribute costs APFS about 9 us, listing the names 2-3 us, and
+// the guest asks for security.capability on every write that may have to drop privileges.
+fn lacks_xattr(file: &InodeHandle, name: &CStr) -> bool {
+    let mut names = [0u8; 1024];
+    let len = match file {
+        InodeHandle::Path(path) => unsafe {
+            libc::listxattr(
+                path.as_ptr(),
+                names.as_mut_ptr() as *mut libc::c_char,
+                names.len(),
+                0,
+            )
+        },
+        InodeHandle::Fd(fd) => unsafe {
+            libc::flistxattr(*fd, names.as_mut_ptr() as *mut libc::c_char, names.len(), 0)
+        },
+    };
+    // On error, including names that do not fit, the caller asks for the attribute itself.
+    len >= 0
+        && !names[..len as usize]
+            .split(|b| *b == 0)
+            .any(|n| n == name.to_bytes())
+}
+
 /// Remove the security.capability extended attribute
 fn remove_security_capability(file: &InodeHandle) {
+    let cap = CStr::from_bytes_with_nul(SECURITY_CAPABILITY).unwrap();
+    if lacks_xattr(file, cap) {
+        return;
+    }
     let ret = match file {
         InodeHandle::Path(path) => unsafe {
             libc::removexattr(path.as_ptr(), SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
@@ -2741,8 +2769,13 @@ impl FileSystem for PassthroughFs {
 
         let mut buf = vec![0; size as usize];
 
+        let ihandle = self.inode_to_handle(inode, true)?;
+        if lacks_xattr(&ihandle, name) {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ENODATA)));
+        }
+
         // Safe because this will only modify the contents of `buf`
-        let res = match self.inode_to_handle(inode, true)? {
+        let res = match ihandle {
             InodeHandle::Path(c_path) => unsafe {
                 if size == 0 {
                     libc::getxattr(
@@ -3437,5 +3470,37 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lacks_xattr_tells_present_from_missing_names() {
+        let path = std::env::temp_dir().join(format!("libkrun-{}-xattr", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let file = InodeHandle::Path(c_path.clone());
+        let cap = CStr::from_bytes_with_nul(SECURITY_CAPABILITY).unwrap();
+        assert!(lacks_xattr(&file, cap));
+
+        let value = b"v";
+        for name in [c"user.other", c"security.capability"] {
+            let res = unsafe {
+                libc::setxattr(
+                    c_path.as_ptr(),
+                    name.as_ptr(),
+                    value.as_ptr() as *const _,
+                    1,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(res, 0);
+        }
+        assert!(!lacks_xattr(&file, cap));
+        assert!(lacks_xattr(&file, c"security.capabilit"));
+        remove_security_capability(&file);
+        assert!(lacks_xattr(&file, cap));
+        assert!(!lacks_xattr(&file, c"user.other"));
+
+        std::fs::remove_file(&path).unwrap();
     }
 }
