@@ -5,8 +5,8 @@ use utils::worker_message::WorkerMessage;
 
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::AtomicI32;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -90,6 +90,8 @@ const POLL_TIME: Duration = Duration::from_micros(50);
 pub struct SharedQueue {
     queue: Mutex<Queue>,
     evt: Arc<EventFd>,
+    // When a thread last finished serving this queue, in ns since START; 0 for never.
+    last_served: AtomicU64,
 }
 
 impl SharedQueue {
@@ -97,8 +99,19 @@ impl SharedQueue {
         Self {
             queue: Mutex::new(queue),
             evt,
+            last_served: AtomicU64::new(0),
         }
     }
+
+    fn mark_served(&self) {
+        self.last_served.store(now_ns().max(1), Ordering::Relaxed);
+    }
+}
+
+static START: OnceLock<Instant> = OnceLock::new();
+
+fn now_ns() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 /// What serving a request needs; shared by the workers and vCPU threads of a device.
@@ -158,27 +171,38 @@ impl FsContext {
 }
 
 /// Serves request queues on the vCPU thread that notified them, as long as no other thread is
-/// serving the same queue (`KRUN_FS_INLINE=1`, at most `KRUN_FS_INLINE_MAX` requests per notification).
+/// serving the same queue, at most `KRUN_FS_INLINE_MAX` requests per notification.
+///
+/// `KRUN_FS_INLINE=1` does so only for a queue that has been idle for longer than the worker's poll
+/// window: a request that follows the previous one more closely goes to the worker, which then polls
+/// for the rest of the burst. Serving on the vCPU adds the request's service time to the guest's
+/// MMIO exit, which a polling worker overlaps with it; it saves the wakeup of a sleeping worker.
+/// `KRUN_FS_INLINE=2` serves every notification inline.
 #[derive(Default)]
 pub struct InlineQueues {
     max: usize,
+    min_idle_ns: u64,
     // Indexed by queue index; None for queues that only the worker serves.
     active: RwLock<Option<(Arc<FsContext>, Vec<Option<Arc<SharedQueue>>>)>>,
 }
 
 impl InlineQueues {
     pub fn from_env() -> Self {
-        let on = std::env::var("KRUN_FS_INLINE").as_deref() == Ok("1");
         let max = std::env::var("KRUN_FS_INLINE_MAX")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_INLINE_MAX);
-        Self::new(if on { max } else { 0 })
+        match std::env::var("KRUN_FS_INLINE").as_deref() {
+            Ok("1") => Self::new(max, POLL_TIME),
+            Ok("2") => Self::new(max, Duration::ZERO),
+            _ => Self::new(0, Duration::ZERO),
+        }
     }
 
-    pub fn new(max: usize) -> Self {
+    pub fn new(max: usize, min_idle: Duration) -> Self {
         Self {
             max,
+            min_idle_ns: min_idle.as_nanos() as u64,
             active: RwLock::new(None),
         }
     }
@@ -210,6 +234,10 @@ impl InlineQueues {
         let Some(Some(sq)) = queues.get(index as usize) else {
             return false;
         };
+        let last = sq.last_served.load(Ordering::Relaxed);
+        if last != 0 && now_ns().saturating_sub(last) < self.min_idle_ns {
+            return false;
+        }
         // Whoever holds the lock serves the queue to empty before re-enabling notifications, or
         // the worker gets the eventfd from the caller, so a busy queue loses no request.
         let Ok(mut queue) = sq.queue.try_lock() else {
@@ -219,6 +247,7 @@ impl InlineQueues {
         loop {
             queue.disable_notification(&ctx.mem).unwrap();
             budget -= ctx.process_queue(&mut queue, budget);
+            sq.mark_served();
             if !queue.enable_notification(&ctx.mem).unwrap() {
                 return true;
             }
@@ -353,6 +382,7 @@ impl FsWorker {
                 break;
             }
         }
+        sq.mark_served();
     }
 
     fn poll_queue(&self, queue: &mut Queue) {
@@ -379,7 +409,11 @@ mod tests {
     use crate::virtio::queue::tests::VirtQueue;
     use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 
-    fn setup(mem: &GuestMemoryMmap, max: usize) -> (VirtQueue<'_>, Arc<SharedQueue>, InlineQueues) {
+    fn setup(
+        mem: &GuestMemoryMmap,
+        max: usize,
+        min_idle: Duration,
+    ) -> (VirtQueue<'_>, Arc<SharedQueue>, InlineQueues) {
         let vq = VirtQueue::new(GuestAddress(0), mem, 16);
         let evt = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
         let sq = Arc::new(SharedQueue::new(vq.create_queue(), evt));
@@ -393,7 +427,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             map_sender: None,
         });
-        let inline = InlineQueues::new(max);
+        let inline = InlineQueues::new(max, min_idle);
         inline.activate(ctx, vec![None, Some(sq.clone())]);
         (vq, sq, inline)
     }
@@ -424,7 +458,7 @@ mod tests {
     #[test]
     fn inline_serves_the_queue_without_waking_the_worker() {
         let mem = mem();
-        let (vq, sq, inline) = setup(&mem, 16);
+        let (vq, sq, inline) = setup(&mem, 16, Duration::ZERO);
         add_requests(&mem, &vq, 3);
         assert!(inline.notify(1));
         assert_eq!(vq.used.idx.get(), 3);
@@ -435,7 +469,7 @@ mod tests {
     #[test]
     fn inline_leaves_hiprio_busy_and_inactive_queues_to_the_worker() {
         let mem = mem();
-        let (vq, sq, inline) = setup(&mem, 16);
+        let (vq, sq, inline) = setup(&mem, 16, Duration::ZERO);
         add_requests(&mem, &vq, 1);
         assert!(!inline.notify(0));
         assert!(!inline.notify(7));
@@ -449,9 +483,22 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_inline_leaves_a_busy_stream_to_the_worker() {
+        let mem = mem();
+        let (vq, _sq, inline) = setup(&mem, 16, Duration::from_secs(60));
+        add_requests(&mem, &vq, 1);
+        // Never served yet.
+        assert!(inline.notify(1));
+        add_requests(&mem, &vq, 1);
+        // Right after the previous request.
+        assert!(!inline.notify(1));
+        assert_eq!(vq.used.idx.get(), 1);
+    }
+
+    #[test]
     fn inline_hands_requests_beyond_the_limit_to_the_worker() {
         let mem = mem();
-        let (vq, sq, inline) = setup(&mem, 2);
+        let (vq, sq, inline) = setup(&mem, 2, Duration::ZERO);
         add_requests(&mem, &vq, 3);
         assert!(inline.notify(1));
         assert_eq!(vq.used.idx.get(), 2);
