@@ -230,7 +230,6 @@ const INLINE_WRITE_MAX: usize =
 /// service time to the guest's MMIO exit, which a polling worker overlaps with it; it saves the
 /// wakeup of a sleeping worker.
 /// `KRUN_FS_INLINE=2` serves every notification inline, `KRUN_FS_INLINE=0` none.
-#[derive(Default)]
 pub struct InlineQueues {
     max: usize,
     min_idle_ns: u64,
