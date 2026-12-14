@@ -756,6 +756,11 @@ impl PassthroughFs {
         self.long_timeouts_safe.store(notified, Ordering::Relaxed);
     }
 
+    /// Whether the guest negotiated the writeback cache.
+    pub fn writeback(&self) -> bool {
+        self.writeback.load(Ordering::Relaxed)
+    }
+
     /// The attribute and entry timeouts for a reply.
     pub(super) fn timeouts(&self) -> (Duration, Duration) {
         let (attr, entry) = (self.cfg.attr_timeout, self.cfg.entry_timeout);

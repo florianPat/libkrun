@@ -17,7 +17,7 @@ use vm_memory::{Bytes, GuestMemoryMmap};
 use super::super::{DescriptorChain, FsError, Queue};
 use super::augment_fs::AugmentFs;
 use super::descriptor_utils::{Reader, Writer};
-use super::fuse::{InHeader, Opcode};
+use super::fuse::{InHeader, Opcode, WriteIn};
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
@@ -39,6 +39,14 @@ impl FsServer {
             FsServer::ReadWrite(s) => Some(s.fs().inner()),
             _ => None,
         }
+    }
+
+    // Inline serving is only wired up on macOS.
+    fn writeback(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.passthrough().is_some_and(|fs| fs.writeback());
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 
     fn handle_message(
@@ -136,7 +144,7 @@ impl FsContext {
             let Some(head) = queue.pop(&self.mem) else {
                 break;
             };
-            if inline && !serve_inline(&self.mem, &head) {
+            if inline && !serve_inline(&self.mem, &head, self.server.writeback()) {
                 queue.undo_pop();
                 return (served, true);
             }
@@ -177,15 +185,19 @@ impl FsContext {
 }
 
 /// Whether a vCPU should serve this request itself. The guest sends asynchronous requests (RELEASE,
-/// readahead READ) while holding a spinlock that its other vCPUs then spin on, and data, sync and
-/// lock requests take long; those go to the worker, as do requests the guest does not poll for.
-fn serve_inline(mem: &GuestMemoryMmap, head: &DescriptorChain) -> bool {
+/// readahead READ, writeback WRITE) while holding a spinlock that its other vCPUs then spin on, and
+/// data, sync and lock requests take long; those go to the worker, as do requests the guest does
+/// not poll for.
+fn serve_inline(mem: &GuestMemoryMmap, head: &DescriptorChain, writeback: bool) -> bool {
     if (head.len as usize) < std::mem::size_of::<InHeader>() {
         return true;
     }
     let Ok(h) = mem.read_obj::<InHeader>(head.addr) else {
         return true;
     };
+    if h.opcode == Opcode::Write as u32 {
+        return !writeback && h.len as usize <= INLINE_WRITE_MAX;
+    }
     ![
         Opcode::Read,
         Opcode::Release,
@@ -204,6 +216,10 @@ fn serve_inline(mem: &GuestMemoryMmap, head: &DescriptorChain) -> bool {
     .iter()
     .any(|&op| op as u32 == h.opcode)
 }
+
+// The guest module polls for WRITE replies up to 64 KiB of data (poll_write_max).
+const INLINE_WRITE_MAX: usize =
+    std::mem::size_of::<InHeader>() + std::mem::size_of::<WriteIn>() + 64 * 1024;
 
 /// Serves request queues on the vCPU thread that notified them, as long as no other thread is
 /// serving the same queue, at most `KRUN_FS_INLINE_MAX` requests per notification.
@@ -480,16 +496,27 @@ mod tests {
     }
 
     fn add_ops(mem: &GuestMemoryMmap, vq: &VirtQueue, ops: &[Opcode]) {
-        for (op, i) in ops.iter().zip(vq.avail.idx.get()..) {
+        let len = std::mem::size_of::<InHeader>() as u32;
+        add_sized_ops(
+            mem,
+            vq,
+            &ops.iter().map(|&op| (op, len)).collect::<Vec<_>>(),
+        );
+    }
+
+    /// Queues requests whose header claims `len` bytes; only the header is in guest memory.
+    fn add_sized_ops(mem: &GuestMemoryMmap, vq: &VirtQueue, ops: &[(Opcode, u32)]) {
+        for (&(op, len), i) in ops.iter().zip(vq.avail.idx.get()..) {
             let (d, buf) = (2 * i, 0x10000 + u64::from(i) * 0x1000);
             let hdr = InHeader {
-                len: std::mem::size_of::<InHeader>() as u32,
-                opcode: *op as u32,
+                len,
+                opcode: op as u32,
                 unique: u64::from(i) + 1,
                 ..Default::default()
             };
             mem.write_obj(hdr, GuestAddress(buf)).unwrap();
-            vq.dtable[d as usize].set(buf, hdr.len, VIRTQ_DESC_F_NEXT, d + 1);
+            let hlen = std::mem::size_of::<InHeader>() as u32;
+            vq.dtable[d as usize].set(buf, hlen, VIRTQ_DESC_F_NEXT, d + 1);
             vq.dtable[d as usize + 1].set(buf + 0x800, 0x400, VIRTQ_DESC_F_WRITE, 0);
             let idx = vq.avail.idx.get();
             vq.avail.ring[usize::from(idx) % 16].set(d);
@@ -554,6 +581,21 @@ mod tests {
         assert_eq!(vq.used.idx.get(), 1);
         assert_eq!(sq.evt.read().unwrap(), 1);
         assert_eq!(sq.queue.lock().unwrap().len(&mem), 2);
+    }
+
+    #[test]
+    fn inline_leaves_large_writes_to_the_worker() {
+        let mem = mem();
+        let (vq, sq, inline) = setup(&mem, 16, Duration::ZERO);
+        let small = INLINE_WRITE_MAX as u32;
+        add_sized_ops(
+            &mem,
+            &vq,
+            &[(Opcode::Write, small), (Opcode::Write, small + 1)],
+        );
+        assert!(inline.notify(1));
+        assert_eq!(vq.used.idx.get(), 1);
+        assert_eq!(sq.evt.read().unwrap(), 1);
     }
 
     #[test]
