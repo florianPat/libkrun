@@ -164,7 +164,15 @@ pub trait VirtioDevice: AsAny + Send {
     fn shm_region(&self) -> Option<&VirtioShmRegion> {
         None
     }
+
+    /// A handler that serves a queue notification on the notifying vCPU thread, where the
+    /// transport supports that; it returns false to have the queue eventfd signalled instead.
+    fn queue_notify_handler(&self) -> Option<QueueNotifyHandler> {
+        None
+    }
 }
+
+pub type QueueNotifyHandler = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
 pub trait VmmExitObserver: Send {
     /// Callback to finish processing or cleanup the device resources

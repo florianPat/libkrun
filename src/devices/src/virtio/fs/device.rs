@@ -14,12 +14,12 @@ use virtio_bindings::{virtio_config::VIRTIO_F_VERSION_1, virtio_ring::VIRTIO_RIN
 use vm_memory::{ByteValued, GuestMemoryMmap};
 
 use super::super::{
-    ActivateError, ActivateResult, DeviceQueue, DeviceState, FsError, QueueConfig, VirtioDevice,
-    VirtioShmRegion,
+    ActivateError, ActivateResult, DeviceQueue, DeviceState, FsError, QueueConfig,
+    QueueNotifyHandler, VirtioDevice, VirtioShmRegion,
 };
 use super::passthrough;
 use super::virtual_entry::VirtualDirEntry;
-use super::worker::FsWorker;
+use super::worker::{FsContext, FsWorker, InlineQueues, SharedQueue};
 use super::ExportTable;
 use super::{defs, defs::uapi};
 use crate::virtio::passthrough::PermissionSemantics;
@@ -58,6 +58,7 @@ pub struct Fs {
     exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
     map_sender: Option<Sender<WorkerMessage>>,
+    inline: Arc<InlineQueues>,
 }
 
 impl Fs {
@@ -108,6 +109,7 @@ impl Fs {
             exit_code,
             #[cfg(target_os = "macos")]
             map_sender: None,
+            inline: Arc::new(InlineQueues::from_env()),
         })
     }
 
@@ -212,26 +214,37 @@ impl VirtioDevice for Fs {
             ActivateError::BadActivate
         })?;
 
+        let ctx = Arc::new(FsContext {
+            interrupt: interrupt.clone(),
+            mem: mem.clone(),
+            allow_idmap: self.allow_idmap,
+            shm_region: self.shm_region.clone(),
+            server,
+            exit_code: self.exit_code.clone(),
+            #[cfg(target_os = "macos")]
+            map_sender: self.map_sender.clone(),
+        });
+        let queues: Vec<Arc<SharedQueue>> = queues
+            .into_iter()
+            .map(|dq| Arc::new(SharedQueue::new(dq.queue, dq.event)))
+            .collect();
+
+        if self.inline.enabled() {
+            // The high priority queue (FORGET, INTERRUPT) stays with the worker.
+            let inline = queues
+                .iter()
+                .enumerate()
+                .map(|(i, q)| (i > 0).then(|| q.clone()))
+                .collect();
+            self.inline.activate(ctx.clone(), inline);
+        }
+
         // The first worker serves the high priority queue and the first request queue, every
         // further worker one more request queue.
         let mut queues = queues.into_iter();
-        let first: Vec<DeviceQueue> = queues.by_ref().take(2).collect();
+        let first: Vec<Arc<SharedQueue>> = queues.by_ref().take(2).collect();
         for group in std::iter::once(first).chain(queues.map(|q| vec![q])) {
-            let (worker_queues, queue_evts) =
-                group.into_iter().map(|dq| (dq.queue, dq.event)).unzip();
-            let worker = FsWorker::new(
-                worker_queues,
-                queue_evts,
-                interrupt.clone(),
-                mem.clone(),
-                self.allow_idmap,
-                self.shm_region.clone(),
-                server.clone(),
-                self.worker_stopfd.try_clone().unwrap(),
-                self.exit_code.clone(),
-                #[cfg(target_os = "macos")]
-                self.map_sender.clone(),
-            );
+            let worker = FsWorker::new(group, ctx.clone(), self.worker_stopfd.try_clone().unwrap());
             self.worker_threads.push(worker.run());
         }
 
@@ -247,7 +260,15 @@ impl VirtioDevice for Fs {
         self.shm_region.as_ref()
     }
 
+    fn queue_notify_handler(&self) -> Option<QueueNotifyHandler> {
+        let inline = self.inline.clone();
+        inline
+            .enabled()
+            .then(|| Arc::new(move |index| inline.notify(index)) as QueueNotifyHandler)
+    }
+
     fn reset(&mut self) -> bool {
+        self.inline.deactivate();
         if !self.worker_threads.is_empty() {
             let _ = self.worker_stopfd.write(1);
             for worker in self.worker_threads.drain(..) {

@@ -77,17 +77,25 @@ impl PartialOrd for BusRange {
 ///
 /// This doesn't have any restrictions on what kind of device or address space this applies to. The
 /// only restriction is that no two devices can overlap in this address space.
+/// Handles a guest write to one register without taking the owning device's lock; returns false
+/// to leave the write to the device.
+pub type FastWrite = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct Bus {
     devices: BTreeMap<BusRange, Arc<Mutex<dyn BusDevice>>>,
+    fast_writes: BTreeMap<u64, FastWrite>,
 }
 
 impl Bus {
     /// Constructs an a bus with an empty address space.
     pub fn new() -> Bus {
-        Bus {
-            devices: BTreeMap::new(),
-        }
+        Bus::default()
+    }
+
+    /// Lets `handler` take writes to `addr` first, on the writing vCPU thread.
+    pub fn insert_fast_write(&mut self, addr: u64, handler: FastWrite) {
+        self.fast_writes.insert(addr, handler);
     }
 
     fn first_before(&self, addr: u64) -> Option<(BusRange, &Mutex<dyn BusDevice>)> {
@@ -159,6 +167,9 @@ impl Bus {
     ///
     /// Returns true on success, otherwise `data` is untouched.
     pub fn write(&self, vcpuid: u64, addr: u64, data: &[u8]) -> bool {
+        if self.fast_writes.get(&addr).is_some_and(|f| f(data)) {
+            return true;
+        }
         if let Some((offset, dev)) = self.get_device(addr) {
             // OK to unwrap as lock() failing is a serious error condition and should panic.
             dev.lock()
@@ -236,6 +247,19 @@ mod tests {
         assert!(!bus.write(0, 0x20, &[0, 0, 0, 0]));
         assert!(!bus.read(0, 0x06, &mut [0, 0, 0, 0]));
         assert!(!bus.write(0, 0x06, &[0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn fast_write_goes_first_and_can_decline() {
+        let mut bus = Bus::new();
+        assert!(bus
+            .insert(Arc::new(Mutex::new(ConstantDevice)), 0x10, 0x10)
+            .is_ok());
+        bus.insert_fast_write(0x14, Arc::new(|data: &[u8]| data[0] == 7));
+        // Taken by the handler: ConstantDevice would assert on this value.
+        assert!(bus.write(0, 0x14, &[7, 0, 0, 0]));
+        // Declined, so the device sees it.
+        assert!(bus.write(0, 0x14, &[4, 5, 6, 7]));
     }
 
     #[test]
