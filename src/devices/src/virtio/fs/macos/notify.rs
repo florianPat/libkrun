@@ -13,16 +13,20 @@ use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::{Read, Write};
 use std::mem::size_of;
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use vm_memory::ByteValued;
 
 use super::super::fuse::{NotifyInvalEntryOut, NotifyInvalInodeOut, NotifyOpcode, OutHeader};
 use super::super::worker::FsServer;
+use super::passthrough::PassthroughFs;
 
 const MUST_SCAN_SUB_DIRS: u32 = 0x1;
 const USER_DROPPED: u32 = 0x2;
@@ -36,6 +40,7 @@ const CREATE_FLAG_IGNORE_SELF: u32 = 0x8;
 const CREATE_FLAG_FILE_EVENTS: u32 = 0x10;
 const EVENT_ID_SINCE_NOW: u64 = u64::MAX;
 const LATENCY_S: f64 = 0.02;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 type CfRef = *const c_void;
@@ -144,29 +149,60 @@ impl Notifier {
         let Some(fs) = self.server.passthrough() else {
             return;
         };
+        let mut guest = self.guest.lock().unwrap();
         match agent {
-            Some(mut agent) => {
+            Some(agent) => {
+                *guest = Some(agent);
                 // Names and attributes cached before the agent (re)connected may have missed changes.
-                let _ = agent.write_all(&invalidate_all(fs.open_inodes()).concat());
-                *self.guest.lock().unwrap() = Some(agent);
-                fs.set_notified(true);
+                if self.send(fs, &mut guest, &invalidate_all(fs.open_inodes()).concat()) {
+                    fs.set_notified(true);
+                }
             }
             None => {
                 fs.set_notified(false);
-                *self.guest.lock().unwrap() = None;
+                *guest = None;
             }
         }
+    }
+
+    /// Writes to the agent; on failure drops it, with the long timeouts, and returns false. A write
+    /// that times out may have sent part of a message, so the stream cannot be used again.
+    fn send(&self, fs: &PassthroughFs, guest: &mut Option<UnixStream>, messages: &[u8]) -> bool {
+        let Some(stream) = guest.as_mut() else {
+            return false;
+        };
+        if stream.write_all(messages).is_ok() {
+            return true;
+        }
+        fs.set_notified(false);
+        let _ = stream.shutdown(Shutdown::Both);
+        *guest = None;
+        false
     }
 }
 
 /// Hands each agent that connects to `connected`, one at a time, and `None` once it is gone.
 fn serve_agents(listener: UnixListener, connected: impl Fn(Option<UnixStream>)) {
     for stream in listener.incoming().flatten() {
+        // A stuck agent must not hold the FSEvents queue and the guest lock for long.
+        let no_sigpipe: libc::c_int = 1;
+        // SAFETY: setsockopt only reads the int passed by pointer.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                &no_sigpipe as *const _ as *const c_void,
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let Ok(writer) = stream.try_clone() else {
             continue;
         };
         connected(Some(writer));
-        // The agent never writes, so a read only returns once it disconnects.
+        // The agent never writes, so a read only returns once it disconnects or the writer shut
+        // the stream down.
         let mut byte = [0u8; 1];
         while matches!((&stream).read(&mut byte), Ok(n) if n > 0) {}
         connected(None);
@@ -212,11 +248,7 @@ extern "C" fn on_events(
     }
 
     let mut guest = notifier.guest.lock().unwrap();
-    if let Some(stream) = guest.as_mut() {
-        if stream.write_all(&messages).is_err() {
-            *guest = None;
-        }
-    }
+    notifier.send(fs, &mut guest, &messages);
 }
 
 /// The notifications one FSEvents event needs, for the inodes `known` maps host paths to and the
@@ -346,19 +378,39 @@ mod tests {
         let _ = std::fs::remove_file(&socket);
     }
 
-    #[test]
-    fn a_failed_start_keeps_timeouts_capped() {
+    fn server() -> Arc<FsServer> {
         let cfg = super::super::passthrough::Config {
             root_dir: std::env::temp_dir().to_str().unwrap().to_string(),
-            attr_timeout: std::time::Duration::from_secs(60),
-            entry_timeout: std::time::Duration::from_secs(60),
+            attr_timeout: Duration::from_secs(60),
+            entry_timeout: Duration::from_secs(60),
             ..Default::default()
         };
-        let server =
-            super::super::super::worker::FsWorker::server(Some(cfg), false, Vec::new()).unwrap();
+        super::super::super::worker::FsWorker::server(Some(cfg), false, Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn a_failed_write_drops_the_agent_and_the_long_timeouts() {
+        let notifier = Notifier {
+            server: server(),
+            guest: Mutex::new(None),
+        };
+        let fs = notifier.server.passthrough().unwrap();
+        let (agent, host) = UnixStream::pair().unwrap();
+        notifier.connected(Some(agent));
+        assert_eq!(fs.timeouts().0, Duration::from_secs(60));
+        drop(host);
+        let mut guest = notifier.guest.lock().unwrap();
+        assert!(!notifier.send(fs, &mut guest, &inc_epoch()));
+        assert!(guest.is_none());
+        assert!(fs.timeouts().0 < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_failed_start_keeps_timeouts_capped() {
+        let server = server();
         let fs = server.passthrough().unwrap();
         let capped = fs.timeouts();
-        assert!(capped.0 < std::time::Duration::from_secs(60));
+        assert!(capped.0 < Duration::from_secs(60));
         fs.set_notified(true);
         assert!(start(server.clone(), "/", "/nonexistent-krun-dir/notify.sock").is_err());
         assert_eq!(fs.timeouts(), capped);
