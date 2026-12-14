@@ -154,6 +154,14 @@ impl DirStream {
     }
 }
 
+// Handle-less listings: the listing id above, the entry index below this bit of an offset. Offsets
+// stay positive, as the guest keeps them in a loff_t.
+const LISTING_SHIFT: u32 = 32;
+const LISTING_INDEX_MASK: u64 = (1 << LISTING_SHIFT) - 1;
+const LISTING_ID_MASK: u64 = (1 << 31) - 1;
+// Readers that stop early leave their listing behind; beyond this many the oldest goes.
+const MAX_LISTINGS: usize = 256;
+
 // Opening a file on macOS costs more than ten times a dup(), so read-only opens reuse an fd kept
 // per inode until the guest forgets the inode or the cache is full. A full scan of a source tree
 // (grep, an IDE indexer) cycles through tens of thousands of files.
@@ -694,8 +702,11 @@ pub struct PassthroughFs {
     handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
     next_handle: AtomicU64,
 
-    // Listings for readdir without an open handle, once the guest stopped sending OPENDIR.
-    dir_snapshots: Mutex<HashMap<Inode, Arc<Mutex<DirStream>>>>,
+    // Listings for readdir without an open handle, once the guest stopped sending OPENDIR, by
+    // listing id, with their directory. Each entry's offset carries the id in its high bits, so
+    // every reader keeps its own listing.
+    dir_snapshots: Mutex<BTreeMap<u64, (Inode, Arc<Mutex<DirStream>>)>>,
+    next_listing: AtomicU64,
 
     ro_fds: Mutex<RoFdCache>,
 
@@ -738,7 +749,8 @@ impl PassthroughFs {
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
 
-            dir_snapshots: Mutex::new(HashMap::new()),
+            dir_snapshots: Mutex::new(BTreeMap::new()),
+            next_listing: AtomicU64::new(0),
 
             ro_fds: Mutex::new(RoFdCache::new(ro_fd_cache_capacity())),
 
@@ -969,25 +981,36 @@ impl PassthroughFs {
         Ok(())
     }
 
-    // The guest reads a listing from offset 0 to its end; a read at offset 0 takes a new snapshot.
+    // A read at offset 0 takes a new listing; the guest reads it to its end, then once more past
+    // it, which drops the listing.
     fn do_readdir_without_handle<F>(
         &self,
         inode: Inode,
         offset: u64,
-        add_entry: F,
+        mut add_entry: F,
     ) -> io::Result<()>
     where
         F: FnMut(DirEntry) -> io::Result<usize>,
     {
-        let snapshot = {
+        let (id, index) = (offset >> LISTING_SHIFT, offset & LISTING_INDEX_MASK);
+        let (id, snapshot) = {
             let mut snapshots = self.dir_snapshots.lock().unwrap();
-            if offset == 0 {
-                snapshots.remove(&inode);
+            match snapshots
+                .get(&id)
+                .filter(|(i, _)| offset != 0 && *i == inode)
+            {
+                Some((_, snapshot)) => (id, snapshot.clone()),
+                // Also for a reader whose listing was dropped: it goes on in a new one.
+                None => {
+                    let id = self.next_listing.fetch_add(1, Ordering::Relaxed) & LISTING_ID_MASK;
+                    while snapshots.len() >= MAX_LISTINGS {
+                        snapshots.pop_first();
+                    }
+                    let snapshot = Arc::new(Mutex::new(DirStream::new()));
+                    snapshots.insert(id, (inode, snapshot.clone()));
+                    (id, snapshot)
+                }
             }
-            snapshots
-                .entry(inode)
-                .or_insert_with(|| Arc::new(Mutex::new(DirStream::new())))
-                .clone()
         };
 
         let mut ds = snapshot.lock().unwrap();
@@ -1002,16 +1025,31 @@ impl PassthroughFs {
             ds.ready = true;
         }
 
-        if emit_dir_entries(&ds, offset, add_entry) {
+        if index as usize >= ds.entries.len() {
             let mut snapshots = self.dir_snapshots.lock().unwrap();
             if snapshots
-                .get(&inode)
-                .is_some_and(|s| Arc::ptr_eq(s, &snapshot))
+                .get(&id)
+                .is_some_and(|(_, s)| Arc::ptr_eq(s, &snapshot))
             {
-                snapshots.remove(&inode);
+                snapshots.remove(&id);
             }
+            return Ok(());
         }
+        let base = id << LISTING_SHIFT;
+        emit_dir_entries(&ds, index, |mut entry| {
+            entry.offset |= base;
+            add_entry(entry)
+        });
         Ok(())
+    }
+
+    /// Drops what this server keeps for an inode the guest has forgotten.
+    fn forgotten(&self, inode: Inode) {
+        self.ro_fds.lock().unwrap().fds.remove(&inode);
+        self.dir_snapshots
+            .lock()
+            .unwrap()
+            .retain(|_, (i, _)| *i != inode);
     }
 
     fn open_inode_read_only(&self, inode: Inode, flags: i32) -> io::Result<File> {
@@ -1363,8 +1401,7 @@ impl PassthroughFs {
     }
 }
 
-// Returns whether the end of the listing was reached.
-fn emit_dir_entries<F>(ds: &DirStream, mut offset: u64, mut add_entry: F) -> bool
+fn emit_dir_entries<F>(ds: &DirStream, mut offset: u64, mut add_entry: F)
 where
     F: FnMut(DirEntry) -> io::Result<usize>,
 {
@@ -1373,7 +1410,7 @@ where
 
         let name = entry.name;
         match add_entry(entry) {
-            Ok(0) => return false,
+            Ok(0) => return,
             Ok(_) => {}
             Err(e) => {
                 warn!(
@@ -1381,11 +1418,10 @@ where
                     String::from_utf8_lossy(name),
                     e
                 );
-                return false;
+                return;
             }
         }
     }
-    true
 }
 
 // The cached fds must leave room for everything else in the process, whose fd limit is often
@@ -1812,7 +1848,7 @@ impl FileSystem for PassthroughFs {
 
         forget_one(&mut inodes, inode, count);
         if inodes.get(&inode).is_none() {
-            self.ro_fds.lock().unwrap().fds.remove(&inode);
+            self.forgotten(inode);
         }
     }
 
@@ -1822,7 +1858,7 @@ impl FileSystem for PassthroughFs {
         for (inode, count) in requests {
             forget_one(&mut inodes, inode, count);
             if inodes.get(&inode).is_none() {
-                self.ro_fds.lock().unwrap().fds.remove(&inode);
+                self.forgotten(inode);
             }
         }
     }
@@ -3207,24 +3243,37 @@ mod tests {
         fs
     }
 
-    // Reads the root listing without a handle, at most `per_call` entries per READDIR.
-    fn list_without_handle(fs: &PassthroughFs, per_call: usize) -> Vec<String> {
+    // One READDIR of the root without a handle: at most `per_call` names, and the offset to go on.
+    fn read_without_handle(fs: &PassthroughFs, offset: u64, per_call: usize) -> (Vec<String>, u64) {
+        let (mut names, mut next) = (Vec::new(), offset);
+        fs.readdir(CTX, fuse::ROOT_ID, 0, 4096, offset, |e| {
+            if names.len() == per_call {
+                return Ok(0);
+            }
+            names.push(String::from_utf8_lossy(e.name).into_owned());
+            next = e.offset;
+            Ok(1)
+        })
+        .unwrap();
+        (names, next)
+    }
+
+    // Reads the root listing without a handle from `offset` to its end, as the guest does.
+    fn list_from(fs: &PassthroughFs, mut offset: u64, per_call: usize) -> Vec<String> {
         let mut names = Vec::new();
         loop {
-            let before = names.len();
-            fs.readdir(CTX, fuse::ROOT_ID, 0, 4096, before as u64, |e| {
-                if names.len() - before == per_call {
-                    return Ok(0);
-                }
-                names.push(String::from_utf8_lossy(e.name).into_owned());
-                Ok(1)
-            })
-            .unwrap();
-            if names.len() == before {
+            let (more, next) = read_without_handle(fs, offset, per_call);
+            if more.is_empty() {
                 names.sort();
                 return names;
             }
+            names.extend(more);
+            offset = next;
         }
+    }
+
+    fn list_without_handle(fs: &PassthroughFs, per_call: usize) -> Vec<String> {
+        list_from(fs, 0, per_call)
     }
 
     #[test]
@@ -3239,6 +3288,35 @@ mod tests {
         let fs = always_cached_share("readdir", &["a", "b", "c", "d", "e"]);
         assert_eq!(list_without_handle(&fs, 2), ["a", "b", "c", "d", "e"]);
         assert!(fs.dir_snapshots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn readdir_without_handle_keeps_a_listing_per_reader() {
+        let fs = always_cached_share("readers", &["a", "b", "c", "d"]);
+        let (mut first, offset) = read_without_handle(&fs, 0, 2);
+        std::fs::write(Path::new(&fs.cfg.root_dir).join("e"), b"").unwrap();
+        assert_eq!(list_without_handle(&fs, 3), ["a", "b", "c", "d", "e"]);
+        first.extend(list_from(&fs, offset, 1));
+        first.sort();
+        assert_eq!(first, ["a", "b", "c", "d"]);
+        assert!(fs.dir_snapshots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn readdir_without_handle_drops_listings_of_forgotten_and_old_readers() {
+        let fs = always_cached_share("abandoned", &["a", "b"]);
+        std::fs::create_dir(Path::new(&fs.cfg.root_dir).join("d")).unwrap();
+        std::fs::write(Path::new(&fs.cfg.root_dir).join("d/f"), b"").unwrap();
+        let d = fs.lookup(CTX, fuse::ROOT_ID, c"d").unwrap().inode;
+        fs.readdir(CTX, d, 0, 4096, 0, |_| Ok(1)).unwrap();
+        assert_eq!(fs.dir_snapshots.lock().unwrap().len(), 1);
+        fs.forget(CTX, d, 1);
+        assert!(fs.dir_snapshots.lock().unwrap().is_empty());
+
+        for _ in 0..MAX_LISTINGS + 10 {
+            read_without_handle(&fs, 0, 1);
+        }
+        assert_eq!(fs.dir_snapshots.lock().unwrap().len(), MAX_LISTINGS);
     }
 
     #[test]
