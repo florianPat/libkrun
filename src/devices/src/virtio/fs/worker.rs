@@ -130,7 +130,14 @@ pub struct FsContext {
 impl FsContext {
     /// Serves up to `limit` requests from `queue` and returns how many it served. With `inline`, it
     /// stops before a request that should not hold up a vCPU and also returns true.
-    fn process_queue(&self, queue: &mut Queue, limit: usize, inline: bool) -> (usize, bool) {
+    fn process_queue(
+        &self,
+        queue: &mut Queue,
+        limit: usize,
+        inline: bool,
+        stats: &mut super::profile::Stats,
+    ) -> (usize, bool) {
+        let profile = super::profile::enabled();
         let mut served = 0;
         while served < limit {
             let Some(head) = queue.pop(&self.mem) else {
@@ -141,6 +148,7 @@ impl FsContext {
                 return (served, true);
             }
             served += 1;
+            let t0 = if profile { super::profile::now_ns() } else { 0 };
             let reader = Reader::new(&self.mem, head.clone())
                 .map_err(FsError::QueueReader)
                 .unwrap();
@@ -164,12 +172,18 @@ impl FsContext {
                 }
             };
 
+            let t1 = if profile { super::profile::now_ns() } else { 0 };
             if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
                 error!("failed to add used elements to the queue: {e:?}");
             }
 
             if queue.needs_notification(&self.mem).unwrap() {
                 self.interrupt.signal_used_queue();
+            }
+            if profile {
+                let t2 = super::profile::now_ns();
+                stats.served(t1 - t0);
+                stats.signaled(t2 - t1);
             }
         }
         (served, false)
@@ -276,28 +290,38 @@ impl InlineQueues {
         };
         let last = sq.last_served.load(Ordering::Relaxed);
         if last != 0 && now_ns().saturating_sub(last) < self.min_idle_ns {
+            super::profile::INLINE_RECENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
         // Whoever holds the lock serves the queue to empty before re-enabling notifications, or
         // the worker gets the eventfd from the caller, so a busy queue loses no request.
         let Ok(mut queue) = sq.queue.try_lock() else {
+            super::profile::INLINE_BUSY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         };
-        let mut budget = self.max;
-        loop {
-            queue.disable_notification(&ctx.mem).unwrap();
-            let (served, deferred) = ctx.process_queue(&mut queue, budget, true);
-            budget -= served;
-            sq.mark_served();
-            if !queue.enable_notification(&ctx.mem).unwrap() {
-                return true;
+        super::profile::INLINE_STATS.with_borrow_mut(|stats| {
+            let mut budget = self.max;
+            loop {
+                queue.disable_notification(&ctx.mem).unwrap();
+                let (served, deferred) = ctx.process_queue(&mut queue, budget, true, stats);
+                budget -= served;
+                sq.mark_served();
+                if !queue.enable_notification(&ctx.mem).unwrap() {
+                    break;
+                }
+                if budget == 0 || deferred {
+                    drop(queue);
+                    super::profile::INLINE_HANDOFF
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = sq.evt.write(1);
+                    break;
+                }
             }
-            if budget == 0 || deferred {
-                drop(queue);
-                let _ = sq.evt.write(1);
-                return true;
+            if super::profile::enabled() {
+                stats.maybe_print_inline(super::profile::now_ns());
             }
-        }
+        });
+        true
     }
 }
 
@@ -308,6 +332,7 @@ pub struct FsWorker {
     queues: Vec<Arc<SharedQueue>>,
     ctx: Arc<FsContext>,
     stop_fd: EventFd,
+    stats: super::profile::Stats,
 }
 
 impl FsWorker {
@@ -349,6 +374,7 @@ impl FsWorker {
             queues,
             ctx,
             stop_fd,
+            stats: Default::default(),
         }
     }
 
@@ -407,17 +433,23 @@ impl FsWorker {
 
     fn handle_event(&mut self, queue_index: usize) {
         debug!("Fs: queue event: {queue_index}");
-        let sq = &self.queues[queue_index];
+        let profile = super::profile::enabled();
+        if profile {
+            self.stats.wake(super::profile::now_ns());
+        }
+        let sq = self.queues[queue_index].clone();
         if let Err(e) = sq.evt.read() {
             error!("Failed to get queue event: {e:?}");
         }
 
-        let mem = &self.ctx.mem;
+        let ctx = self.ctx.clone();
+        let mem = &ctx.mem;
         let mut queue = sq.queue.lock().unwrap();
         loop {
             queue.disable_notification(mem).unwrap();
 
-            self.ctx.process_queue(&mut queue, usize::MAX, false);
+            self.ctx
+                .process_queue(&mut queue, usize::MAX, false, &mut self.stats);
             self.poll_queue(&mut queue);
 
             if !queue.enable_notification(mem).unwrap() {
@@ -425,16 +457,20 @@ impl FsWorker {
             }
         }
         sq.mark_served();
+        if profile {
+            self.stats.maybe_print(super::profile::now_ns());
+        }
     }
 
-    fn poll_queue(&self, queue: &mut Queue) {
+    fn poll_queue(&mut self, queue: &mut Queue) {
         let mut deadline = Instant::now() + POLL_TIME;
         while Instant::now() < deadline {
             if queue.is_empty(&self.ctx.mem) {
                 std::hint::spin_loop();
                 continue;
             }
-            self.ctx.process_queue(queue, usize::MAX, false);
+            self.ctx
+                .process_queue(queue, usize::MAX, false, &mut self.stats);
             deadline = Instant::now() + POLL_TIME;
         }
     }
