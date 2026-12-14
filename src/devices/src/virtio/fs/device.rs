@@ -75,7 +75,6 @@ impl Fs {
         let tag = fs_id.into_bytes();
         let mut config = VirtioFsConfig::default();
         config.tag[..tag.len()].copy_from_slice(tag.as_slice());
-        config.num_request_queues = 1;
 
         let attr_timeout = if matches!(semantics, PermissionSemantics::LinuxSimplified) {
             // As uid/gid are context-dependent, attributes can't be cached.
@@ -107,7 +106,7 @@ impl Fs {
             .clamp(1, defs::MAX_REQUEST_QUEUES as u32);
         config.num_request_queues = queues;
         let inline = Arc::new(InlineQueues::from_env());
-        log::warn!(
+        log::debug!(
             "lab virtio-fs knobs: entry={entry_timeout:?} attr={attr_timeout:?} cache={cache_policy:?} writeback={writeback} queues={queues} inline={}/{}",
             std::env::var("KRUN_FS_INLINE").unwrap_or_default(),
             inline.max()
@@ -146,11 +145,6 @@ impl Fs {
 
     pub fn id(&self) -> &str {
         defs::FS_DEV_ID
-    }
-
-    /// Sets how many request queues the guest may use, each served by its own worker thread.
-    pub fn set_num_request_queues(&mut self, num: u32) {
-        self.config.num_request_queues = num.clamp(1, defs::MAX_REQUEST_QUEUES as u32);
     }
 
     pub fn set_shm_region(&mut self, shm_region: VirtioShmRegion) {
