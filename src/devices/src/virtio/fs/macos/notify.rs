@@ -88,6 +88,10 @@ struct Notifier {
 
 /// Watches `root` and serves notifications on the Unix socket `socket`.
 pub fn start(server: Arc<FsServer>, root: &str, socket: &str) -> std::io::Result<()> {
+    if let Some(fs) = server.passthrough() {
+        fs.set_notified(false);
+    }
+    let root = CString::new(root).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)?;
     // shortcut: one notifier per device for the life of the process, never freed or stopped.
@@ -96,14 +100,6 @@ pub fn start(server: Arc<FsServer>, root: &str, socket: &str) -> std::io::Result
         guest: Mutex::new(None),
     }));
 
-    if let Some(fs) = notifier.server.passthrough() {
-        fs.set_notified(false);
-    }
-    thread::Builder::new()
-        .name("fs notify".into())
-        .spawn(move || serve_agents(listener, |agent| notifier.connected(agent)))?;
-
-    let root = CString::new(root).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let context = StreamContext {
         version: 0,
         info: notifier as *const Notifier as *mut c_void,
@@ -126,12 +122,20 @@ pub fn start(server: Arc<FsServer>, root: &str, socket: &str) -> std::io::Result
             LATENCY_S,
             CREATE_FLAG_FILE_EVENTS | CREATE_FLAG_IGNORE_SELF | CREATE_FLAG_NO_DEFER,
         );
+        if stream.is_null() {
+            return Err(std::io::Error::other("FSEventStreamCreate failed"));
+        }
         let queue = dispatch_queue_create(c"fs notify events".as_ptr(), std::ptr::null());
         FSEventStreamSetDispatchQueue(stream, queue);
         if FSEventStreamStart(stream) == 0 {
             return Err(std::io::Error::other("FSEventStreamStart failed"));
         }
     }
+
+    // Agents only once events flow: a connected agent turns the long timeouts on.
+    thread::Builder::new()
+        .name("fs notify".into())
+        .spawn(move || serve_agents(listener, |agent| notifier.connected(agent)))?;
     Ok(())
 }
 
@@ -340,6 +344,24 @@ mod tests {
         let _agent = UnixStream::connect(&socket).unwrap();
         assert_eq!(rx.recv_timeout(timeout), Ok(true));
         let _ = std::fs::remove_file(&socket);
+    }
+
+    #[test]
+    fn a_failed_start_keeps_timeouts_capped() {
+        let cfg = super::super::passthrough::Config {
+            root_dir: std::env::temp_dir().to_str().unwrap().to_string(),
+            attr_timeout: std::time::Duration::from_secs(60),
+            entry_timeout: std::time::Duration::from_secs(60),
+            ..Default::default()
+        };
+        let server =
+            super::super::super::worker::FsWorker::server(Some(cfg), false, Vec::new()).unwrap();
+        let fs = server.passthrough().unwrap();
+        let capped = fs.timeouts();
+        assert!(capped.0 < std::time::Duration::from_secs(60));
+        fs.set_notified(true);
+        assert!(start(server.clone(), "/", "/nonexistent-krun-dir/notify.sock").is_err());
+        assert_eq!(fs.timeouts(), capped);
     }
 
     #[test]

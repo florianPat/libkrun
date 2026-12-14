@@ -704,7 +704,7 @@ pub struct PassthroughFs {
     // `cfg.writeback` is true and `init` was called with `FsOptions::WRITEBACK_CACHE`.
     writeback: AtomicBool,
     announce_submounts: AtomicBool,
-    // False while host change notifications are set up but no guest agent receives them.
+    // True only while a guest agent receives host change notifications.
     long_timeouts_safe: AtomicBool,
     cfg: Config,
 }
@@ -745,7 +745,7 @@ impl PassthroughFs {
 
             writeback: AtomicBool::new(false),
             announce_submounts: AtomicBool::new(false),
-            long_timeouts_safe: AtomicBool::new(true),
+            long_timeouts_safe: AtomicBool::new(false),
             cfg,
         })
     }
@@ -757,7 +757,7 @@ impl PassthroughFs {
     }
 
     /// The attribute and entry timeouts for a reply.
-    fn timeouts(&self) -> (Duration, Duration) {
+    pub(super) fn timeouts(&self) -> (Duration, Duration) {
         let (attr, entry) = (self.cfg.attr_timeout, self.cfg.entry_timeout);
         if self.long_timeouts_safe.load(Ordering::Relaxed) {
             (attr, entry)
@@ -3381,11 +3381,12 @@ mod tests {
         };
         let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
         let long = (Duration::from_secs(60), Duration::from_secs(60));
-        assert_eq!(fs.timeouts(), long);
-        fs.set_notified(false);
-        assert_eq!(fs.timeouts(), (UNNOTIFIED_TIMEOUT, UNNOTIFIED_TIMEOUT));
+        let capped = (UNNOTIFIED_TIMEOUT, UNNOTIFIED_TIMEOUT);
+        assert_eq!(fs.timeouts(), capped);
         fs.set_notified(true);
         assert_eq!(fs.timeouts(), long);
+        fs.set_notified(false);
+        assert_eq!(fs.timeouts(), capped);
     }
 
     #[test]
