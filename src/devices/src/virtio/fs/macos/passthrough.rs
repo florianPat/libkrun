@@ -58,6 +58,7 @@ struct InodeData {
     dev: i32,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
+    is_dir: bool,
 }
 
 enum InodeHandle {
@@ -785,14 +786,19 @@ impl PassthroughFs {
             .map(|d| d.inode)
     }
 
-    /// The inodes the guest holds open, each once.
-    pub fn open_inodes(&self) -> BTreeSet<Inode> {
-        self.handles
+    /// The inodes whose cached data INC_EPOCH leaves alone, each once: the files the guest holds
+    /// open, and the directories it knows, whose listings it may cache without an open handle.
+    pub fn epoch_survivors(&self) -> BTreeSet<Inode> {
+        let mut inodes: BTreeSet<Inode> = self
+            .handles
             .read()
             .unwrap()
             .values()
             .map(|h| h.inode)
-            .collect()
+            .collect();
+        let known = self.inodes.read().unwrap();
+        inodes.extend(known.values().filter(|d| d.is_dir).map(|d| d.inode));
+        inodes
     }
 
     fn inode_to_handle(&self, inode: Inode, supports_fd: bool) -> io::Result<InodeHandle> {
@@ -1674,6 +1680,7 @@ impl FileSystem for PassthroughFs {
                 dev: st.st_dev,
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
+                is_dir: true,
             }),
         );
 
@@ -1779,6 +1786,7 @@ impl FileSystem for PassthroughFs {
                     dev: st.st_dev,
                     refcount: AtomicU64::new(1),
                     unlinked_fd: AtomicI64::new(-1),
+                    is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
                 }),
             );
 
@@ -3392,6 +3400,22 @@ mod tests {
         assert_eq!(fs.timeouts(), long);
         fs.set_notified(false);
         assert_eq!(fs.timeouts(), capped);
+    }
+
+    #[test]
+    fn epoch_survivors_are_open_files_and_known_directories() {
+        let (fs, dir) = share("survivors");
+        std::fs::create_dir(dir.join("d")).unwrap();
+        std::fs::write(dir.join("open"), b"").unwrap();
+        std::fs::write(dir.join("closed"), b"").unwrap();
+        let d = fs.lookup(CTX, fuse::ROOT_ID, c"d").unwrap().inode;
+        let open = fs.lookup(CTX, fuse::ROOT_ID, c"open").unwrap().inode;
+        fs.lookup(CTX, fuse::ROOT_ID, c"closed").unwrap();
+        fs.open(CTX, open, false, libc::O_RDONLY as u32).unwrap();
+
+        let want: BTreeSet<Inode> = [fuse::ROOT_ID, d, open].into();
+        assert_eq!(fs.epoch_survivors(), want);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
