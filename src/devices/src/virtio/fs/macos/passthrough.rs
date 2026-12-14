@@ -1155,13 +1155,17 @@ impl PassthroughFs {
     /// after which its volfs path no longer resolves (closed in `forget_one`). The guest can only
     /// reach an unlinked file through a handle it holds open, so a file is kept as a dup of that
     /// handle's fd, which spares a host open() on every unlink; a directory is opened, since a
-    /// guest process may still sit in it.
+    /// guest process may still sit in it. An inode with another link keeps its volfs path, and a
+    /// stored fd would replace every later open of that other name.
     fn keep_unlinked(&self, path: &CStr) -> Option<RawFd> {
         let mut st = MaybeUninit::<libc::stat>::uninit();
         if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } < 0 {
             return None;
         }
         let st = unsafe { st.assume_init() };
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR && st.st_nlink > 1 {
+            return None;
+        }
         let fd = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
             unsafe { libc::open(path.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC) }
         } else {
@@ -3531,6 +3535,34 @@ mod tests {
         assert_eq!(fs.getattr(CTX, open, None).unwrap().0.st_size, 4);
         assert_eq!(kept_fd(&fs, closed), -1);
         assert!(fs.getattr(CTX, closed, None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unlink_of_a_hard_link_leaves_opens_of_the_other_name_alone() {
+        let (fs, dir) = share("hardlink");
+        std::fs::write(dir.join("a"), b"content").unwrap();
+        std::fs::hard_link(dir.join("a"), dir.join("b")).unwrap();
+        let a = fs.lookup(CTX, fuse::ROOT_ID, c"a").unwrap().inode;
+        let b = fs.lookup(CTX, fuse::ROOT_ID, c"b").unwrap().inode;
+        assert_eq!(a, b);
+        fs.open(CTX, a, false, libc::O_RDONLY as u32).unwrap();
+
+        fs.unlink(CTX, fuse::ROOT_ID, c"a").unwrap();
+        assert_eq!(kept_fd(&fs, a), -1);
+        let flags = (bindings::LINUX_O_TRUNC | libc::O_WRONLY) as u32;
+        let (handle, _) = fs.open(CTX, b, false, flags).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("b")).unwrap().len(), 0);
+        let fd = fs.handles.read().unwrap()[&handle.unwrap()]
+            .file
+            .read()
+            .unwrap()
+            .as_raw_fd();
+        assert_eq!(
+            unsafe { libc::write(fd, b"new".as_ptr() as *const _, 3) },
+            3
+        );
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"new");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
