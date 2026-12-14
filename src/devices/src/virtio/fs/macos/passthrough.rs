@@ -2375,7 +2375,8 @@ impl FileSystem for PassthroughFs {
                 },
             };
             if res < 0 {
-                return Err(io::Error::last_os_error());
+                let err = linux_error(io::Error::last_os_error());
+                return Err(self.stale_if_unlinked(inode, err));
             }
         }
 
@@ -3598,6 +3599,21 @@ mod tests {
             1_000_000_000
         );
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setattr_times_of_a_removed_directory_is_stale() {
+        let (fs, dir) = share("times-stale");
+        std::fs::create_dir(dir.join("d")).unwrap();
+        let d = fs.lookup(CTX, fuse::ROOT_ID, c"d").unwrap().inode;
+        std::fs::remove_dir(dir.join("d")).unwrap();
+        let attr: bindings::stat64 = unsafe { std::mem::zeroed() };
+        let err = fs
+            .setattr(CTX, d, attr, None, SetattrValid::MTIME)
+            .err()
+            .unwrap();
+        assert_eq!(err.raw_os_error(), estale().raw_os_error());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
