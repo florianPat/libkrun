@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::result;
 use std::thread;
+use std::time::{Duration, Instant};
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
 use virtio_bindings::virtio_blk::*;
@@ -60,6 +61,7 @@ pub struct BlockWorker {
     interrupt: InterruptTransport,
     mem: GuestMemoryMmap,
     disk: DiskProperties,
+    poll: Duration,
     stop_fd: EventFd,
 }
 
@@ -76,6 +78,12 @@ impl BlockWorker {
             interrupt,
             mem,
             disk,
+            poll: Duration::from_micros(
+                std::env::var("KRUN_BLK_POLL_US")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            ),
             stop_fd,
         }
     }
@@ -151,10 +159,25 @@ impl BlockWorker {
             self.device_queue.queue.disable_notification(&mem).unwrap();
 
             self.process_queue(&mem);
+            self.poll_queue(&mem);
 
             if !self.device_queue.queue.enable_notification(&mem).unwrap() {
                 break;
             }
+        }
+    }
+
+    /// Keeps serving while the driver submits within the poll window: the next request of a
+    /// dependent chain (data, journal, FLUSH, commit) then needs neither a kick nor a wakeup.
+    fn poll_queue(&mut self, mem: &GuestMemoryMmap) {
+        let mut deadline = Instant::now() + self.poll;
+        while Instant::now() < deadline {
+            if self.device_queue.queue.is_empty(mem) {
+                std::hint::spin_loop();
+                continue;
+            }
+            self.process_queue(mem);
+            deadline = Instant::now() + self.poll;
         }
     }
 
