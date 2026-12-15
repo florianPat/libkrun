@@ -717,6 +717,11 @@ pub unsafe extern "C" fn krun_add_virtiofs4(
         }
     };
 
+    // lab: KRUN_FS_DAX_MB gives every virtio-fs device a DAX window of that size
+    let shm_size = std::env::var("KRUN_FS_DAX_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(shm_size, |mb| mb << 20);
     let shm = if shm_size > 0 {
         match shm_size.try_into() {
             Ok(s) => Some(s),
