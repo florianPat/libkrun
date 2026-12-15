@@ -217,6 +217,7 @@ pub struct Block {
     cache_type: CacheType,
     disk_image: Arc<Mutex<SyncFormatAccess<Box<dyn DynStorage>>>>,
     disk_image_id: Vec<u8>,
+    raw_file: Option<Arc<File>>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
 
@@ -254,6 +255,7 @@ impl Block {
             .open(PathBuf::from(&disk_image_path))?;
 
         let disk_image_id = DiskProperties::build_disk_image_id(&disk_image, &id);
+        let raw_file = matches!(disk_image_format, ImageType::Raw).then(|| Arc::new(disk_image));
 
         let file_opts = StorageOpenOptions::new()
             .write(!is_disk_read_only)
@@ -332,6 +334,7 @@ impl Block {
             cache_type,
             disk_image,
             disk_image_id,
+            raw_file,
             avail_features,
             acked_features: 0u64,
             device_state: DeviceState::Inactive,
@@ -433,6 +436,7 @@ impl VirtioDevice for Block {
             interrupt.clone(),
             mem.clone(),
             disk,
+            self.raw_file.clone(),
             self.worker_stopfd.try_clone().unwrap(),
         );
         self.worker_thread = Some(worker.run());
