@@ -6,7 +6,9 @@ use super::device::{CacheType, DiskProperties};
 use crate::virtio::InterruptTransport;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::fs::File;
 use std::result;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
@@ -62,7 +64,63 @@ pub struct BlockWorker {
     mem: GuestMemoryMmap,
     disk: DiskProperties,
     poll: Duration,
+    readahead: Option<WriteReadahead>,
     stop_fd: EventFd,
+}
+
+/// Small writes that do not cover whole host pages make the host read the page first, synchronously (~90 µs on
+/// APFS with 16 KiB pages when the page is not cached). For sequential streams of such writes (the ext4 journal,
+/// database logs) this asks the host to read ahead asynchronously, so the read-modify-write finds the page cached.
+struct WriteReadahead {
+    file: Arc<File>,
+    window: u64,
+    // (end of the last write, end of the advised range, last use) per stream
+    streams: [(u64, u64, u64); 4],
+    tick: u64,
+}
+
+impl WriteReadahead {
+    const SMALL_WRITE: u64 = 16 << 10;
+
+    fn new(file: Option<Arc<File>>) -> Option<Self> {
+        let kib: u64 = std::env::var("KRUN_BLK_WRITE_RA_KB").ok()?.parse().ok()?;
+        Some(Self {
+            file: file.filter(|_| kib > 0)?,
+            window: kib << 10,
+            streams: [(u64::MAX, 0, 0); 4],
+            tick: 0,
+        })
+    }
+
+    fn note_write(&mut self, offset: u64, len: u64) {
+        if len >= Self::SMALL_WRITE {
+            return;
+        }
+        self.tick += 1;
+        let end = offset + len;
+        let Some(s) = self.streams.iter_mut().find(|s| s.0 == offset) else {
+            let lru = self.streams.iter_mut().min_by_key(|s| s.2).unwrap();
+            *lru = (end, end, self.tick);
+            return;
+        };
+        s.0 = end;
+        s.2 = self.tick;
+        if end + self.window / 2 > s.1 {
+            let start = end.max(s.1);
+            s.1 = end + self.window;
+            #[cfg(target_os = "macos")]
+            {
+                let ra = libc::radvisory {
+                    ra_offset: start as libc::off_t,
+                    ra_count: (s.1 - start) as libc::c_int,
+                };
+                // Advisory only: a failure leaves the write path as it was.
+                unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_RDADVISE, &ra) };
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = start;
+        }
+    }
 }
 
 impl BlockWorker {
@@ -71,6 +129,7 @@ impl BlockWorker {
         interrupt: InterruptTransport,
         mem: GuestMemoryMmap,
         disk: DiskProperties,
+        raw_file: Option<Arc<File>>,
         stop_fd: EventFd,
     ) -> Self {
         Self {
@@ -84,6 +143,7 @@ impl BlockWorker {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0),
             ),
+            readahead: WriteReadahead::new(raw_file),
             stop_fd,
         }
     }
@@ -256,9 +316,14 @@ impl BlockWorker {
                 if !data_len.is_multiple_of(512) {
                     Err(RequestError::InvalidDataLength)
                 } else {
-                    reader
-                        .read_to_at(&self.disk, data_len, request_header.sector * 512)
-                        .map_err(RequestError::ReadingFromDescriptor)
+                    let offset = request_header.sector * 512;
+                    let n = reader
+                        .read_to_at(&self.disk, data_len, offset)
+                        .map_err(RequestError::ReadingFromDescriptor)?;
+                    if let Some(ra) = &mut self.readahead {
+                        ra.note_write(offset, n as u64);
+                    }
+                    Ok(n)
                 }
             }
             VIRTIO_BLK_T_FLUSH => match self.disk.cache_type() {
@@ -327,5 +392,30 @@ impl BlockWorker {
             }
             _ => Err(RequestError::UnknownRequest),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readahead_follows_a_stream_between_random_writes() {
+        let mut ra = WriteReadahead {
+            file: Arc::new(File::open("/dev/null").unwrap()),
+            window: 256 << 10,
+            streams: [(u64::MAX, 0, 0); 4],
+            tick: 0,
+        };
+        let mut off = 1 << 30;
+        for i in 0..100u64 {
+            ra.note_write(off, 8192);
+            off += 8192;
+            ra.note_write(i * 7919 * 4096, 4096);
+        }
+        let s = ra.streams.iter().find(|s| s.0 == off).expect("stream lost");
+        assert!(s.1 > off && s.1 <= off + (256 << 10));
+        ra.note_write(off, 64 << 10);
+        assert!(ra.streams.iter().any(|s| s.0 == off), "large writes are ignored");
     }
 }
