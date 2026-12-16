@@ -755,7 +755,13 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         const VIRTIO_IOC_EXIT_CODE_REQ: u32 = 0x7602;
 
         match cmd {
-            VIRTIO_IOC_EXIT_CODE_REQ => {
+            VIRTIO_IOC_EXIT_CODE_REQ if inode == fuse::ROOT_ID => {
+                // FUSE omits the UID for ioctl requests when idmapped mounts are
+                // enabled, but still sends the PID of the caller.
+                let init_without_uid = ctx.uid == u32::MAX && ctx.pid == 1;
+                if ctx.uid != 0 && !init_without_uid {
+                    return Err(linux_errno::eperm());
+                }
                 exit_code.store(arg as i32, Ordering::SeqCst);
                 Ok(Vec::new())
             }
@@ -846,6 +852,28 @@ mod tests {
                 },
             }],
         )
+    }
+
+    #[test]
+    fn exit_code_ioctl_checks_caller_and_root_inode() {
+        let fs = overlay_fs(false);
+        let exit_code = Arc::new(AtomicI32::new(i32::MAX));
+        let report = |uid, pid, inode, code| {
+            let ctx = Context { uid, pid, ..CTX };
+            fs.ioctl(ctx, inode, 0, 0, 0x7602, code, 0, 0, &exit_code)
+        };
+
+        for (uid, pid) in [(1000, 10), (1000, 1), (u32::MAX, 10)] {
+            let err = report(uid, pid, fuse::ROOT_ID, 42).unwrap_err();
+            assert_eq!(err.raw_os_error(), linux_errno::eperm().raw_os_error());
+        }
+        assert!(report(0, 10, HOST_INODE, 42).is_err());
+        assert_eq!(exit_code.load(Ordering::SeqCst), i32::MAX);
+
+        report(0, 10, fuse::ROOT_ID, 42).unwrap();
+        assert_eq!(exit_code.load(Ordering::SeqCst), 42);
+        report(u32::MAX, 1, fuse::ROOT_ID, 127).unwrap();
+        assert_eq!(exit_code.load(Ordering::SeqCst), 127);
     }
 
     #[test]
