@@ -330,7 +330,9 @@ impl BlockWorker {
                 CacheType::Writeback => {
                     let diskfile = self.disk.file.lock().unwrap();
                     diskfile.flush().map_err(RequestError::FlushingToDisk)?;
-                    diskfile.sync().map_err(RequestError::FlushingToDisk)?;
+                    if self.disk.host_sync {
+                        diskfile.sync().map_err(RequestError::FlushingToDisk)?;
+                    }
                     Ok(0)
                 }
                 CacheType::Unsafe => Ok(0),
