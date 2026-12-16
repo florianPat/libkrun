@@ -22,7 +22,7 @@ use imago::{
     file::File as ImagoFile, qcow2::Qcow2, raw::Raw, vmdk::Vmdk, DynStorage, FormatDriverBuilder,
     PermissiveImplicitOpenGate, Storage, StorageOpenOptions, SyncFormatAccess,
 };
-use log::{error, warn};
+use log::{error, info, warn};
 use utils::eventfd::{EventFd, EFD_NONBLOCK};
 use virtio_bindings::{
     virtio_blk::*, virtio_config::VIRTIO_F_VERSION_1, virtio_ring::VIRTIO_RING_F_EVENT_IDX,
@@ -37,8 +37,25 @@ use super::{
 
 use crate::virtio::{
     block::{ImageType, SyncMode},
-    ActivateError, InterruptTransport,
+    ActivateError, InterruptTransport, VmmExitObserver,
 };
+
+/// `KRUN_BLK_FLUSH=none` completes guest FLUSH requests without syncing the host file; the data
+/// is still in the host page cache, so it survives a VMM crash but not a host crash.
+fn host_sync_on_flush() -> bool {
+    parse_flush_mode(std::env::var("KRUN_BLK_FLUSH").ok().as_deref())
+}
+
+fn parse_flush_mode(mode: Option<&str>) -> bool {
+    match mode {
+        None | Some("sync") => true,
+        Some("none") => false,
+        Some(other) => {
+            warn!("KRUN_BLK_FLUSH={other} unknown, using sync");
+            true
+        }
+    }
+}
 
 /// Configuration options for disk caching.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -69,6 +86,7 @@ impl CacheType {
 pub(crate) struct DiskProperties {
     cache_type: CacheType,
     pub(crate) file: Arc<Mutex<SyncFormatAccess<Box<dyn DynStorage>>>>,
+    pub(crate) host_sync: bool,
     nsectors: u64,
     image_id: Vec<u8>,
 }
@@ -95,6 +113,7 @@ impl DiskProperties {
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id: disk_image_id,
             file: disk_image,
+            host_sync: host_sync_on_flush(),
         })
     }
 
@@ -457,11 +476,32 @@ impl VirtioDevice for Block {
     }
 }
 
+impl VmmExitObserver for Block {
+    fn on_vmm_exit(&mut self) {
+        if self.cache_type != CacheType::Writeback || host_sync_on_flush() {
+            return;
+        }
+        let disk = self.disk_image.lock().unwrap();
+        match disk.flush().and_then(|_| disk.sync()) {
+            Ok(()) => info!("{}: synced disk on exit", self.id),
+            Err(e) => error!("{}: failed to sync disk on exit: {e}", self.id),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use utils::tempfile::TempFile;
+
+    #[test]
+    fn flush_mode_defaults_to_sync() {
+        assert!(parse_flush_mode(None));
+        assert!(parse_flush_mode(Some("sync")));
+        assert!(!parse_flush_mode(Some("none")));
+        assert!(parse_flush_mode(Some("bogus")));
+    }
 
     #[test]
     fn disk_image_id_prefers_supplied_block_id() {

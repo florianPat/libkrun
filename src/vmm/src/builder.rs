@@ -2331,6 +2331,7 @@ fn attach_block_devices(
 
         // The device mutex mustn't be locked here otherwise it will deadlock.
         attach_mmio_device(vmm, id, intc.clone(), block.clone()).map_err(RegisterBlockDevice)?;
+        vmm.exit_observers.push(block.clone());
     }
 
     Ok(())
