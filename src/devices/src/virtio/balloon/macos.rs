@@ -5,7 +5,7 @@ use std::thread;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use utils::epoll::{EpollEvent, EventSet};
 use utils::pollable_channel::{pollable_channel, PollableChannelReciever, PollableChannelSender};
-use utils::worker_message::{WorkerMessage, RECLAIM_BLOCK_SIZE};
+use utils::worker_message::WorkerMessage;
 use vm_memory::{GuestAddress, GuestMemoryMmap};
 
 use super::defs::QUEUE_SIZE;
@@ -165,12 +165,17 @@ fn reclaim(
     }
 }
 
-/// Smaller or unaligned reports are only madvise()d, so that the guest can't make the VMM split
-/// the stage-2 mapping of its RAM into small pieces, and because the VMM only replaces whole
-/// blocks. Linux reports 2 MiB blocks by default.
+/// Ranges that aren't made of whole host pages can't be given back and are only madvise()d. Linux
+/// reports 2 MiB blocks by default; with `page_reporting.page_reporting_order=2` it reports 16 KiB.
 fn reclaimable(addr: GuestAddress, len: usize) -> bool {
+    let page = host_page_size();
     let len = len as u64;
-    len != 0 && addr.0.is_multiple_of(RECLAIM_BLOCK_SIZE) && len.is_multiple_of(RECLAIM_BLOCK_SIZE)
+    len != 0 && addr.0.is_multiple_of(page) && len.is_multiple_of(page)
+}
+
+fn host_page_size() -> u64 {
+    // SAFETY: sysconf() has no preconditions.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
 
 impl Balloon {
@@ -296,12 +301,17 @@ mod tests {
 
     #[test]
     fn test_reclaimable() {
+        let page = host_page_size() as usize;
         assert!(reclaimable(GuestAddress(0x8000_0000), 2 << 20));
         assert!(reclaimable(GuestAddress(0x8020_0000), 4 << 20));
+        assert!(reclaimable(GuestAddress(0x8010_0000), 3 << 20));
+        assert!(reclaimable(GuestAddress(0x8000_0000 + page as u64), page));
         assert!(!reclaimable(GuestAddress(0x8000_0000), 0));
-        assert!(!reclaimable(GuestAddress(0x8000_0000), 1 << 20));
-        assert!(!reclaimable(GuestAddress(0x8000_0000), 3 << 20));
-        assert!(!reclaimable(GuestAddress(0x8010_0000), 2 << 20));
+        assert!(!reclaimable(GuestAddress(0x8000_0000), page / 4));
+        assert!(!reclaimable(
+            GuestAddress(0x8000_0000 + page as u64 / 4),
+            page
+        ));
     }
 
     #[test]
@@ -419,7 +429,7 @@ mod tests {
     fn test_small_reports_released_right_away() {
         let mem = guest_memory();
         let mut dev = TestDevice::new(&mem, Some(FreePageReportingMode::Replace));
-        dev.report(&[(0x40_0000, 1 << 20), (0x80_1000, 2 << 20)]);
+        dev.report(&[(0x40_0000, 0x1000), (0x80_1000, 2 << 20)]);
         assert!(dev.balloon.process_frq());
         assert_eq!(dev.used(), 1);
         assert!(dev.worker.try_recv().is_err());

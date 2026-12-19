@@ -221,15 +221,14 @@ impl Vm {
         }
     }
 
-    /// Replaces the host pages backing a range of guest RAM with fresh anonymous memory, which
-    /// gives them back to the system and leaves the range reading as zeroes. madvise() can't do
-    /// this: it doesn't release the pages that the guest has written to.
+    /// Gives the host pages backing a range of guest RAM back to the system. Whole blocks of
+    /// `RECLAIM_BLOCK_SIZE` are replaced with fresh anonymous memory and read as zeroes; the pages
+    /// of partial blocks are madvise()d, and may keep their contents until the system takes them.
+    /// Either works only while the range is out of the hypervisor's mapping: madvise() doesn't
+    /// release pages that are mapped into the guest, and replacing part of a block's VM object
+    /// would leave the pages of that part in memory, owned by no process.
     ///
-    /// The range is replaced one block of `RECLAIM_BLOCK_SIZE` at a time, and has to be made of
-    /// whole blocks: replacing part of a larger VM object leaves the pages of that part in
-    /// memory, owned by no process. The hypervisor still unmaps and maps the range as a whole.
-    ///
-    /// Returns whether the pages were replaced. If they weren't, the range is mapped as before.
+    /// Returns whether the pages were given back. If they weren't, the range is mapped as before.
     /// An error means that it couldn't be mapped into the guest again.
     pub fn reclaim_memory(
         &self,
@@ -237,12 +236,10 @@ impl Vm {
         guest_addr: u64,
         len: u64,
     ) -> Result<bool> {
-        if len == 0
-            || !guest_addr.is_multiple_of(RECLAIM_BLOCK_SIZE)
-            || !len.is_multiple_of(RECLAIM_BLOCK_SIZE)
-        {
+        let page = host_page_size();
+        if len == 0 || !guest_addr.is_multiple_of(page) || !len.is_multiple_of(page) {
             warn!(
-                "Not reclaiming memory that isn't made of whole blocks: guest_addr={guest_addr:x}, len={len}"
+                "Not reclaiming memory that isn't made of whole host pages: guest_addr={guest_addr:x}, len={len}"
             );
             return Ok(false);
         }
@@ -260,21 +257,45 @@ impl Vm {
             return Ok(false);
         }
 
-        // SAFETY: the range is within one region of guest memory, so only guest memory is
-        // replaced, and it stays mapped for the VMM's accesses.
-        let reclaimed = match unsafe { map_fresh_blocks(host_addr, guest_addr, len) } {
-            Ok(()) => true,
-            Err(e) => {
+        let end = guest_addr + len;
+        let blocks_start = guest_addr.next_multiple_of(RECLAIM_BLOCK_SIZE).min(end);
+        let blocks_end = (end / RECLAIM_BLOCK_SIZE * RECLAIM_BLOCK_SIZE).max(blocks_start);
+        let host = |addr: u64| host_addr.wrapping_add((addr - guest_addr) as usize);
+        let mut reclaimed = true;
+        if blocks_start < blocks_end {
+            // SAFETY: the blocks are within one region of guest memory, so only guest memory is
+            // replaced, and it stays mapped for the VMM's accesses.
+            if let Err(e) = unsafe {
+                map_fresh_blocks(host(blocks_start), blocks_start, blocks_end - blocks_start)
+            } {
                 error!("Error replacing guest memory: {e}");
-                false
+                reclaimed = false;
             }
-        };
+        }
+        for (start, end) in [(guest_addr, blocks_start), (blocks_end, end)] {
+            if start == end {
+                continue;
+            }
+            // SAFETY: the pages are guest memory whose contents the guest gave up.
+            let ret = unsafe {
+                libc::madvise(host(start).cast(), (end - start) as usize, libc::MADV_FREE)
+            };
+            if ret != 0 {
+                error!("Error freeing guest memory: {}", io::Error::last_os_error());
+                reclaimed = false;
+            }
+        }
 
         self.hvf_vm
             .map_memory(host_addr as u64, guest_addr, len)
             .map_err(Error::SetUserMemoryRegion)?;
         Ok(reclaimed)
     }
+}
+
+fn host_page_size() -> u64 {
+    // SAFETY: sysconf() has no preconditions.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
 
 /// Encapsulates configuration parameters for the guest vCPUS.
@@ -1011,8 +1032,54 @@ mod tests {
             .unwrap();
     }
 
+    /// Whether each page in `range` is marked as modified in this process.
+    fn modified(gm: &GuestMemoryMmap, range: Range<u64>) -> Vec<bool> {
+        let mut vec = vec![0 as libc::c_char; ((range.end - range.start) / page_size()) as usize];
+        // SAFETY: the range is mapped, and the vector has a byte for each of its pages.
+        let ret = unsafe {
+            libc::mincore(
+                host_addr(gm, range.start) as *const libc::c_void,
+                (range.end - range.start) as usize,
+                vec.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret, 0);
+        vec.iter()
+            .map(|&v| v as i32 & libc::MINCORE_MODIFIED != 0)
+            .collect()
+    }
+
     #[test]
-    fn test_reclaim_memory_refuses_what_is_not_whole_blocks() {
+    fn test_reclaim_memory_frees_partial_blocks() {
+        let mut vm = test_vm();
+        let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (3 << 30), 16 * MIB);
+        map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
+        vm.memory_init(&gm).unwrap();
+        touch(&gm, ram.clone(), 1);
+        // The second half of a block, a whole block, and one page of the next block.
+        let run = ram.start + 3 * MIB..ram.start + 6 * MIB + page_size();
+        let block = ram.start + 4 * MIB..ram.start + 6 * MIB;
+
+        assert!(vm
+            .reclaim_memory(&gm, run.start, run.end - run.start)
+            .unwrap());
+
+        assert_blocks_are_empty(&gm, block.clone());
+        assert!(reads(&gm, block.clone(), 0));
+        for part in [run.start..block.start, block.end..run.end] {
+            assert!(modified(&gm, part.clone()).iter().all(|&m| !m), "{part:x?}");
+        }
+        for part in [ram.start..run.start, run.end..ram.end] {
+            assert!(reads(&gm, part.clone(), 1), "{part:x?}");
+            assert!(modified(&gm, part.clone()).iter().all(|&m| m), "{part:x?}");
+        }
+        vm.hvf_vm
+            .unmap_memory(run.start, run.end - run.start)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_reclaim_memory_refuses_what_is_not_whole_pages() {
         let mut vm = test_vm();
         let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (2 << 30), 16 * MIB);
         map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
@@ -1029,15 +1096,13 @@ mod tests {
         };
         let before = objects();
 
-        // Nothing, less than a block, a part of a block, a block that starts in the middle of
-        // one, and a run that ends in the middle of one.
+        // Nothing, less than a page, a page that starts in the middle of one, and a run that ends
+        // in the middle of one.
         for (addr, len) in [
             (ram.start + 2 * MIB, 0),
-            (ram.start + 2 * MIB, MIB),
-            (ram.start + 2 * MIB, RECLAIM_BLOCK_SIZE - page_size()),
-            (ram.start + 3 * MIB, RECLAIM_BLOCK_SIZE),
-            (ram.start + 2 * MIB, 3 * MIB),
-            (ram.start + 2 * MIB, 6 * MIB + page_size()),
+            (ram.start + 2 * MIB, page_size() / 4),
+            (ram.start + 2 * MIB + page_size() / 4, page_size()),
+            (ram.start + 2 * MIB, 3 * MIB + page_size() / 4),
         ] {
             assert!(
                 !vm.reclaim_memory(&gm, addr, len).unwrap(),
