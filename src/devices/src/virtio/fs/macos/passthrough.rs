@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::fs::MetadataExt;
@@ -84,6 +85,14 @@ struct CachedDirEntry {
     type_: u8,
 }
 
+// A listing that readers without a handle are part way through; `id` is in the offsets they got.
+struct Listing {
+    inode: Inode,
+    id: u64,
+    readers: usize,
+    stream: Arc<DirStream>,
+}
+
 struct DirStream {
     entries: Vec<CachedDirEntry>,
     ready: bool,
@@ -105,6 +114,14 @@ impl DirStream {
             type_: u32::from(e.type_),
             name: &e.name,
         })
+    }
+
+    fn content_id(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for e in &self.entries {
+            (e.ino, &e.name, e.type_).hash(&mut hasher);
+        }
+        hasher.finish() & LISTING_ID_MASK
     }
 
     fn fill_from_fd(&mut self, fd: RawFd) -> io::Result<()> {
@@ -741,7 +758,7 @@ pub struct PassthroughFs {
     // Listings for readdir without an open handle, once the guest stopped sending OPENDIR, by
     // listing id, with their directory. Each entry's offset carries the id in its high bits, so
     // every reader keeps its own listing.
-    dir_snapshots: Mutex<BTreeMap<u64, (Inode, Arc<Mutex<DirStream>>)>>,
+    dir_snapshots: Mutex<BTreeMap<u64, Listing>>,
     next_listing: AtomicU64,
 
     ro_fds: Mutex<RoFdCache>,
@@ -1020,7 +1037,8 @@ impl PassthroughFs {
     }
 
     // A read at offset 0 takes a new listing; the guest reads it to its end, then once more past
-    // it, which drops the listing.
+    // it, which drops the listing. Equal listings must get equal offsets: after a reader that
+    // stopped early, Linux completes its readdir cache only from the offset that reader reached.
     fn do_readdir_without_handle<F>(
         &self,
         inode: Inode,
@@ -1031,45 +1049,31 @@ impl PassthroughFs {
         F: FnMut(DirEntry) -> io::Result<usize>,
     {
         let (id, index) = (offset >> LISTING_SHIFT, offset & LISTING_INDEX_MASK);
-        let (id, snapshot) = {
-            let mut snapshots = self.dir_snapshots.lock().unwrap();
-            match snapshots
-                .get(&id)
-                .filter(|(i, _)| offset != 0 && *i == inode)
-            {
-                Some((_, snapshot)) => (id, snapshot.clone()),
-                // Also for a reader whose listing was dropped: it goes on in a new one.
-                None => {
-                    let id = self.next_listing.fetch_add(1, Ordering::Relaxed) & LISTING_ID_MASK;
-                    while snapshots.len() >= MAX_LISTINGS {
-                        snapshots.pop_first();
-                    }
-                    let snapshot = Arc::new(Mutex::new(DirStream::new()));
-                    snapshots.insert(id, (inode, snapshot.clone()));
-                    (id, snapshot)
-                }
-            }
+        let known = if offset == 0 {
+            None
+        } else {
+            let listings = self.dir_snapshots.lock().unwrap();
+            listings
+                .values()
+                .find(|l| l.inode == inode && l.id == id)
+                .map(|l| (id, l.stream.clone()))
+        };
+        let (id, ds) = match known {
+            Some(known) => known,
+            // Also for a reader whose listing was dropped: it goes on in a new one.
+            None => self.take_listing(inode)?,
         };
 
-        let mut ds = snapshot.lock().unwrap();
-        if !ds.ready {
-            let dir = self.open_inode(inode, libc::O_RDONLY)?;
-            if let Err(e) = ds.fill_from_fd(dir.as_raw_fd()) {
-                if ds.entries.is_empty() {
-                    return Err(e);
-                }
-                warn!("virtio-fs: error in readdir {}: {:?}", inode, e);
-            }
-            ds.ready = true;
-        }
-
         if index as usize >= ds.entries.len() {
-            let mut snapshots = self.dir_snapshots.lock().unwrap();
-            if snapshots
-                .get(&id)
-                .is_some_and(|(_, s)| Arc::ptr_eq(s, &snapshot))
-            {
-                snapshots.remove(&id);
+            let mut listings = self.dir_snapshots.lock().unwrap();
+            let found = listings
+                .iter_mut()
+                .find(|(_, l)| l.inode == inode && l.id == id);
+            if let Some((&key, listing)) = found {
+                listing.readers -= 1;
+                if listing.readers == 0 {
+                    listings.remove(&key);
+                }
             }
             return Ok(());
         }
@@ -1079,6 +1083,39 @@ impl PassthroughFs {
             add_entry(entry)
         });
         Ok(())
+    }
+
+    fn take_listing(&self, inode: Inode) -> io::Result<(u64, Arc<DirStream>)> {
+        let mut ds = DirStream::new();
+        let dir = self.open_inode(inode, libc::O_RDONLY)?;
+        if let Err(e) = ds.fill_from_fd(dir.as_raw_fd()) {
+            if ds.entries.is_empty() {
+                return Err(e);
+            }
+            warn!("virtio-fs: error in readdir {}: {:?}", inode, e);
+        }
+        let id = ds.content_id();
+
+        let mut listings = self.dir_snapshots.lock().unwrap();
+        if let Some(l) = listings
+            .values_mut()
+            .find(|l| l.inode == inode && l.id == id)
+        {
+            l.readers += 1;
+            return Ok((id, l.stream.clone()));
+        }
+        while listings.len() >= MAX_LISTINGS {
+            listings.pop_first();
+        }
+        let stream = Arc::new(ds);
+        let listing = Listing {
+            inode,
+            id,
+            readers: 1,
+            stream: stream.clone(),
+        };
+        listings.insert(self.next_listing.fetch_add(1, Ordering::Relaxed), listing);
+        Ok((id, stream))
     }
 
     /// Drops references the guest gave up. Inodes that go away take their fds and listings with
@@ -1097,7 +1134,7 @@ impl PassthroughFs {
             self.dir_snapshots
                 .lock()
                 .unwrap()
-                .retain(|_, (i, _)| *i != data.inode);
+                .retain(|_, l| l.inode != data.inode);
         }
     }
 
@@ -3404,6 +3441,17 @@ mod tests {
     }
 
     #[test]
+    fn readdir_without_handle_repeats_the_offsets_of_an_unchanged_directory() {
+        let fs = always_cached_share("offsets", &["a", "b", "c"]);
+        let (_, stopped_at) = read_without_handle(&fs, 0, 2);
+        assert_eq!(read_without_handle(&fs, 0, 2).1, stopped_at);
+        assert_eq!(list_without_handle(&fs, 1), ["a", "b", "c"]);
+        assert_eq!(read_without_handle(&fs, 0, 2).1, stopped_at);
+        std::fs::write(Path::new(&fs.cfg.root_dir).join("d"), b"").unwrap();
+        assert_ne!(read_without_handle(&fs, 0, 2).1, stopped_at);
+    }
+
+    #[test]
     fn readdir_without_handle_drops_listings_of_forgotten_and_old_readers() {
         let fs = always_cached_share("abandoned", &["a", "b"]);
         std::fs::create_dir(Path::new(&fs.cfg.root_dir).join("d")).unwrap();
@@ -3414,7 +3462,8 @@ mod tests {
         fs.forget(CTX, d, 1);
         assert!(fs.dir_snapshots.lock().unwrap().is_empty());
 
-        for _ in 0..MAX_LISTINGS + 10 {
+        for i in 0..MAX_LISTINGS + 10 {
+            std::fs::write(Path::new(&fs.cfg.root_dir).join(format!("n{i}")), b"").unwrap();
             read_without_handle(&fs, 0, 1);
         }
         assert_eq!(fs.dir_snapshots.lock().unwrap().len(), MAX_LISTINGS);
