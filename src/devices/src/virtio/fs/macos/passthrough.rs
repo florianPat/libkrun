@@ -1251,18 +1251,16 @@ impl PassthroughFs {
     }
 
     fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
-        let mut handles = self.handles.write().unwrap();
-
-        if let btree_map::Entry::Occupied(e) = handles.entry(handle) {
-            if e.get().inode == inode {
-                // We don't need to close the file here because that will happen automatically when
-                // the last `Arc` is dropped.
-                e.remove();
-                return Ok(());
+        // Dropping the last `Arc` closes the file, which is slow after a write, so it must happen
+        // after the table is unlocked.
+        let _released = {
+            let mut handles = self.handles.write().unwrap();
+            match handles.entry(handle) {
+                btree_map::Entry::Occupied(e) if e.get().inode == inode => e.remove(),
+                _ => return Err(ebadf()),
             }
-        }
-
-        Err(ebadf())
+        };
+        Ok(())
     }
 
     fn do_getattr(
@@ -1509,11 +1507,16 @@ impl PassthroughFs {
             c_path.to_str().unwrap()
         );
 
+        Ok(self.track_inode(st, parent_data.dev))
+    }
+
+    /// The entry for a file with these attributes, with one more reference to its inode.
+    fn track_inode(&self, st: bindings::stat64, parent_dev: i32) -> Entry {
         let mut attr_flags: u32 = 0;
 
         if st.st_mode & libc::S_IFMT == libc::S_IFDIR
             && self.announce_submounts.load(Ordering::Relaxed)
-            && (st.st_dev != parent_data.dev)
+            && (st.st_dev != parent_dev)
         {
             attr_flags |= fuse::ATTR_SUBMOUNT;
         }
@@ -1553,14 +1556,14 @@ impl PassthroughFs {
             inode
         };
 
-        Ok(Entry {
+        Entry {
             inode,
             generation: 0,
             attr: st,
             attr_flags,
             attr_timeout: self.timeouts().0,
             entry_timeout: self.timeouts().1,
-        })
+        }
     }
 
     fn parse_open_flags(&self, flags: i32) -> i32 {
@@ -2170,6 +2173,7 @@ impl FileSystem for PassthroughFs {
         }
         let ihandle = InodeHandle::Fd(fd);
 
+        let file_mode = libc::S_IFREG as u32 | (mode & !(umask & 0o777));
         if complete {
             if let Err(e) = set_stat(
                 &ctx,
@@ -2177,7 +2181,7 @@ impl FileSystem for PassthroughFs {
                 &ihandle,
                 None,
                 Some((ctx.uid, ctx.gid)),
-                Some(libc::S_IFREG as u32 | (mode & !(umask & 0o777))),
+                Some(file_mode),
             ) {
                 unsafe { libc::close(fd) };
                 return Err(e);
@@ -2199,7 +2203,13 @@ impl FileSystem for PassthroughFs {
         // Safe because we just opened this fd.
         let file = Arc::new(RwLock::new(unsafe { File::from_raw_fd(fd) }));
 
-        let entry = self.do_lookup(ctx, parent, name)?;
+        // The file is open and its owner and mode are known, so its attributes need no walk of the
+        // host path and no xattr read.
+        let mut st = istat(&ctx, self.cfg.semantics, &ihandle, complete)?;
+        if complete {
+            st = stat_xattr_common(&mut st, Some(ctx.uid), Some(ctx.gid), Some(file_mode))?;
+        }
+        let entry = self.track_inode(st, st.st_dev);
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
