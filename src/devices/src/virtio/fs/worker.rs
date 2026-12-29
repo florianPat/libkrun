@@ -180,10 +180,10 @@ impl FsContext {
     }
 }
 
-/// Whether a vCPU should serve this request itself. The guest sends asynchronous requests (RELEASE,
-/// readahead READ, writeback WRITE) while holding a spinlock that its other vCPUs then spin on, and
-/// data, sync and lock requests take long; those go to the worker, as do requests the guest does
-/// not poll for.
+/// Whether a vCPU should serve this request itself. The guest sends asynchronous requests (readahead
+/// READ, writeback WRITE) while holding a spinlock that its other vCPUs then spin on, and data, sync
+/// and lock requests take long; those go to the worker, as do requests the guest does not poll for.
+/// RELEASE is asynchronous too, but closing a file is cheaper than waking the worker.
 fn serve_inline(mem: &GuestMemoryMmap, head: &DescriptorChain, writeback: bool) -> bool {
     if (head.len as usize) < std::mem::size_of::<InHeader>() {
         return true;
@@ -196,7 +196,6 @@ fn serve_inline(mem: &GuestMemoryMmap, head: &DescriptorChain, writeback: bool) 
     }
     ![
         Opcode::Read,
-        Opcode::Release,
         Opcode::Releasedir,
         Opcode::Fsync,
         Opcode::Fsyncdir,
@@ -573,11 +572,7 @@ mod tests {
     fn inline_leaves_asynchronous_requests_to_the_worker() {
         let mem = mem();
         let (vq, sq, inline) = setup(&mem, 16, Duration::ZERO);
-        add_ops(
-            &mem,
-            &vq,
-            &[Opcode::Statfs, Opcode::Release, Opcode::Statfs],
-        );
+        add_ops(&mem, &vq, &[Opcode::Statfs, Opcode::Read, Opcode::Statfs]);
         assert!(inline.notify(1));
         assert_eq!(vq.used.idx.get(), 1);
         assert_eq!(sq.evt.read().unwrap(), 1);
