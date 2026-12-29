@@ -242,6 +242,14 @@ impl Vmm {
                 .push(vcpu.start_threaded().map_err(Error::VcpuHandle)?);
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            let threads: Vec<_> = self.vcpus_handles.iter().map(|h| &h.vcpu_thread).collect();
+            if let Err(e) = macos::boost::start(&threads) {
+                warn!("vCPUs keep the default priority: {e}");
+            }
+        }
+
         // The vcpus start off in the `Paused` state, let them run.
         self.resume_vcpus()?;
 
