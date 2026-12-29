@@ -232,6 +232,21 @@ impl RoFdCache {
     }
 }
 
+/// How many directories the guest changed last stay open, to skip the walk of their volfs path.
+const DIR_FD_CACHE: usize = 64;
+
+/// Where to find a directory entry: a name relative to an open directory, or a whole path.
+struct HostEntry {
+    dir: Option<Arc<File>>,
+    path: CString,
+}
+
+impl HostEntry {
+    fn dirfd(&self) -> RawFd {
+        self.dir.as_ref().map_or(libc::AT_FDCWD, |d| d.as_raw_fd())
+    }
+}
+
 struct HandleData {
     inode: Inode,
     file: Arc<RwLock<File>>,
@@ -762,6 +777,8 @@ pub struct PassthroughFs {
     next_listing: AtomicU64,
 
     ro_fds: Mutex<RoFdCache>,
+    // Most recently used last.
+    dir_fds: Mutex<VecDeque<(Inode, Arc<File>)>>,
 
     map_windows: Mutex<HashMap<u64, u64>>,
 
@@ -806,6 +823,7 @@ impl PassthroughFs {
             next_listing: AtomicU64::new(0),
 
             ro_fds: Mutex::new(RoFdCache::new(ro_fd_cache_capacity())),
+            dir_fds: Mutex::new(VecDeque::new()),
 
             map_windows: Mutex::new(HashMap::new()),
 
@@ -937,6 +955,52 @@ impl PassthroughFs {
         .map_err(|_| einval())?;
         debug!("name_to_path: path={}", cstr.to_string_lossy());
         Ok(cstr)
+    }
+
+    fn host_entry(&self, parent: Inode, name: &CStr) -> io::Result<HostEntry> {
+        if let Some(dir) = self.dir_fd(parent) {
+            return Ok(HostEntry {
+                dir: Some(dir),
+                path: name.to_owned(),
+            });
+        }
+        Ok(HostEntry {
+            dir: None,
+            path: self.name_to_path(parent, name)?,
+        })
+    }
+
+    fn dir_fd(&self, inode: Inode) -> Option<Arc<File>> {
+        {
+            let mut fds = self.dir_fds.lock().unwrap();
+            if let Some(i) = fds.iter().rposition(|(cached, _)| *cached == inode) {
+                let entry = fds.remove(i)?;
+                let dir = entry.1.clone();
+                fds.push_back(entry);
+                return Some(dir);
+            }
+        }
+        let InodeHandle::Path(path) = self.inode_to_handle(inode, true).ok()? else {
+            return None;
+        };
+        // O_EVTONLY: a cached directory must not keep its volume from being ejected.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_EVTONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // Safe because we just opened this fd.
+        let dir = Arc::new(unsafe { File::from_raw_fd(fd) });
+        let mut fds = self.dir_fds.lock().unwrap();
+        let evicted = (fds.len() >= DIR_FD_CACHE).then(|| fds.pop_front());
+        fds.push_back((inode, dir.clone()));
+        drop(fds);
+        drop(evicted);
+        Some(dir)
     }
 
     fn open_inode(&self, inode: Inode, mut flags: i32) -> io::Result<File> {
@@ -1131,6 +1195,10 @@ impl PassthroughFs {
         for data in gone {
             let cached = self.ro_fds.lock().unwrap().fds.remove(&data.inode);
             drop(cached);
+            self.dir_fds
+                .lock()
+                .unwrap()
+                .retain(|(i, _)| *i != data.inode);
             self.dir_snapshots
                 .lock()
                 .unwrap()
@@ -1311,9 +1379,17 @@ impl PassthroughFs {
     /// handle's fd, which spares a host open() on every unlink; a directory is opened, since a
     /// guest process may still sit in it. An inode with another link keeps its volfs path, and a
     /// stored fd would replace every later open of that other name.
-    fn keep_unlinked(&self, path: &CStr) -> Option<RawFd> {
+    fn keep_unlinked(&self, dirfd: RawFd, path: &CStr) -> Option<RawFd> {
         let mut st = MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } < 0 {
+        if unsafe {
+            libc::fstatat(
+                dirfd,
+                path.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } < 0
+        {
             return None;
         }
         let st = unsafe { st.assume_init() };
@@ -1321,7 +1397,7 @@ impl PassthroughFs {
             return None;
         }
         let fd = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            unsafe { libc::open(path.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC) }
+            unsafe { libc::openat(dirfd, path.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC) }
         } else {
             let altkey = InodeAltKey {
                 ino: st.st_ino,
@@ -1370,11 +1446,11 @@ impl PassthroughFs {
         name: &CStr,
         flags: libc::c_int,
     ) -> io::Result<()> {
-        let c_path = self.name_to_path(parent, name)?;
-        let unlinked_fd = self.keep_unlinked(&c_path);
+        let entry = self.host_entry(parent, name)?;
+        let unlinked_fd = self.keep_unlinked(entry.dirfd(), &entry.path);
 
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe { libc::unlinkat(libc::AT_FDCWD, c_path.as_ptr(), flags) };
+        let res = unsafe { libc::unlinkat(entry.dirfd(), entry.path.as_ptr(), flags) };
         let err = io::Error::last_os_error();
 
         if res == 0 {
@@ -2143,7 +2219,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
-        let c_path = self.name_to_path(parent, name)?;
+        let entry = self.host_entry(parent, name)?;
 
         let flags = self.parse_open_flags(flags as i32);
         let (host_mode, complete) = match self.cfg.semantics {
@@ -2162,8 +2238,9 @@ impl FileSystem for PassthroughFs {
         // really check `flags` because if the kernel can't handle poorly specified flags then we
         // have much bigger problems.
         let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
+            libc::openat(
+                entry.dirfd(),
+                entry.path.as_ptr(),
                 flags | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                 host_mode,
             )
@@ -2548,7 +2625,7 @@ impl FileSystem for PassthroughFs {
             & (bindings::LINUX_RENAME_EXCHANGE | bindings::LINUX_RENAME_NOREPLACE)
             == 0
         {
-            self.keep_unlinked(&new_cpath)
+            self.keep_unlinked(libc::AT_FDCWD, &new_cpath)
         } else {
             None
         };
@@ -3566,6 +3643,58 @@ mod tests {
         let data = fs.handles.read().unwrap()[&handle.unwrap()].clone();
         let fd = data.file.read().unwrap().as_raw_fd();
         Ok(fd)
+    }
+
+    fn create(fs: &PassthroughFs, parent: Inode, name: &CStr) -> io::Result<Inode> {
+        let flags = (bindings::LINUX_O_CREAT | bindings::LINUX_O_EXCL) as u32;
+        fs.create(
+            CTX,
+            parent,
+            name,
+            0o644,
+            false,
+            flags,
+            0,
+            Extensions::default(),
+        )
+        .map(|(entry, _, _)| entry.inode)
+    }
+
+    #[test]
+    fn cached_directory_fd_follows_a_host_rename_and_ends_with_the_inode() {
+        let (fs, dir) = share("dir-fd-cache");
+        std::fs::create_dir(dir.join("d")).unwrap();
+        let d = fs.lookup(CTX, fuse::ROOT_ID, c"d").unwrap().inode;
+        create(&fs, d, c"a").unwrap();
+        assert_eq!(fs.dir_fds.lock().unwrap().len(), 1);
+
+        std::fs::rename(dir.join("d"), dir.join("e")).unwrap();
+        create(&fs, d, c"b").unwrap();
+        fs.unlink(CTX, d, c"a").unwrap();
+        assert!(dir.join("e/b").exists() && !dir.join("e/a").exists());
+
+        fs.unlink(CTX, d, c"b").unwrap();
+        std::fs::remove_dir(dir.join("e")).unwrap();
+        assert_eq!(
+            create(&fs, d, c"c").unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        fs.forget(CTX, d, 1);
+        assert!(fs.dir_fds.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn directory_fd_cache_is_bounded() {
+        let (fs, dir) = share("dir-fd-bound");
+        for i in 0..DIR_FD_CACHE + 3 {
+            let name = CString::new(format!("d{i}")).unwrap();
+            std::fs::create_dir(dir.join(name.to_str().unwrap())).unwrap();
+            let d = fs.lookup(CTX, fuse::ROOT_ID, &name).unwrap().inode;
+            create(&fs, d, c"f").unwrap();
+        }
+        assert_eq!(fs.dir_fds.lock().unwrap().len(), DIR_FD_CACHE);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
