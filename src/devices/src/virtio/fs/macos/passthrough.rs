@@ -1601,36 +1601,36 @@ impl PassthroughFs {
             ino: st.st_ino,
             dev: st.st_dev,
         };
-        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
-
-        let inode = if let Some(data) = data {
-            // Matches with the release store in `forget`.
-            data.refcount.fetch_add(1, Ordering::Acquire);
-            data.inode
-        } else {
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
-            let inode = self.inode_alloc.next();
-            self.inodes.write().unwrap().insert(
-                inode,
-                InodeAltKey {
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                },
-                Arc::new(InodeData {
-                    inode,
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                    refcount: AtomicU64::new(1),
-                    unlinked_fd: AtomicI64::new(-1),
-                    is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
-                    read_only_file: Mutex::new(Weak::new()),
-                }),
-            );
-
-            inode
+        // `forget_one` drops an inode without references under the write lock, so the lock must cover
+        // both finding the inode and taking the reference.
+        let known = |inodes: &MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>| {
+            inodes.get_alt(&altkey).map(|data| {
+                data.refcount.fetch_add(1, Ordering::Relaxed);
+                data.inode
+            })
         };
+        let found = known(&self.inodes.read().unwrap());
+        let inode = found.unwrap_or_else(|| {
+            let mut inodes = self.inodes.write().unwrap();
+            // Another lookup of the same file may have added it since.
+            known(&inodes).unwrap_or_else(|| {
+                let inode = self.inode_alloc.next();
+                inodes.insert(
+                    inode,
+                    altkey,
+                    Arc::new(InodeData {
+                        inode,
+                        ino: st.st_ino,
+                        dev: st.st_dev,
+                        refcount: AtomicU64::new(1),
+                        unlinked_fd: AtomicI64::new(-1),
+                        is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
+                        read_only_file: Mutex::new(Weak::new()),
+                    }),
+                );
+                inode
+            })
+        });
 
         Entry {
             inode,
@@ -3796,6 +3796,24 @@ mod tests {
             .unwrap();
         assert_ne!(entry.inode, 0);
         assert_ne!(fs.lookup(CTX, fuse::ROOT_ID, c"x").unwrap().inode, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_looked_up_inode_survives_lookups_and_forgets_of_other_threads() {
+        let (fs, dir) = share("lookup-race");
+        std::fs::write(dir.join("f"), b"").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        let inode = fs.lookup(CTX, fuse::ROOT_ID, c"f").unwrap().inode;
+                        fs.getattr(CTX, inode, None).unwrap();
+                        fs.forget(CTX, inode, 1);
+                    }
+                });
+            }
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
