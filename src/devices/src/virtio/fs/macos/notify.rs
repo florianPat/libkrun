@@ -321,7 +321,7 @@ extern "C" fn on_events(
 
 /// The notifications one FSEvents event needs, for what `host` finds at a path (see
 /// `PassthroughFs::host_inode`) and the inodes INC_EPOCH does not reach (`survivors`).
-fn changes<I: IntoIterator<Item = u64>>(
+fn changes<I: IntoIterator<Item = (u64, bool)>>(
     path: &Path,
     flags: u32,
     host: impl Fn(&Path) -> Option<Option<u64>>,
@@ -391,9 +391,16 @@ fn watch_mask(flags: u32, this: Option<Option<u64>>) -> u32 {
 /// directory's cached listing stays too (the current directory is never looked up again). So the
 /// `survivors`, open files and known directories, are invalidated one by one; every known inode
 /// would flood the guest whenever a busy host overran FSEvents.
-fn invalidate_all(survivors: impl IntoIterator<Item = u64>) -> Vec<Vec<u8>> {
+///
+/// A directory gets one byte invalidated: Linux drops a listing that misses a page, and krunfs
+/// keeps it if the directory's times are still the same.
+fn invalidate_all(survivors: impl IntoIterator<Item = (u64, bool)>) -> Vec<Vec<u8>> {
     std::iter::once(inc_epoch())
-        .chain(survivors.into_iter().map(inval_inode))
+        .chain(
+            survivors
+                .into_iter()
+                .map(|(inode, is_dir)| inval_range(inode, i64::from(is_dir))),
+        )
         .collect()
 }
 
@@ -403,10 +410,15 @@ fn inc_epoch() -> Vec<u8> {
 }
 
 fn inval_inode(inode: u64) -> Vec<u8> {
+    inval_range(inode, 0)
+}
+
+/// `len` 0 is the whole file.
+fn inval_range(inode: u64, len: i64) -> Vec<u8> {
     let body = NotifyInvalInodeOut {
         ino: inode,
         off: 0,
-        len: 0,
+        len,
     };
     message(NotifyOpcode::InvalInode, body.as_slice(), &[])
 }
@@ -634,9 +646,10 @@ mod tests {
     }
 
     #[test]
-    fn dropped_events_also_invalidate_open_files_only() {
-        let out = changes(Path::new("/r"), USER_DROPPED, |_| Some(Some(1)), || [4, 9]);
-        assert_eq!(out, vec![inc_epoch(), inval_inode(4), inval_inode(9)]);
+    fn dropped_events_also_invalidate_open_files_and_directories() {
+        let survivors = || [(4, false), (9, true)];
+        let out = changes(Path::new("/r"), USER_DROPPED, |_| Some(Some(1)), survivors);
+        assert_eq!(out, vec![inc_epoch(), inval_inode(4), inval_range(9, 1)]);
         let (len, code, _) = header(&out[1]);
         assert_eq!(
             (len as usize, code),

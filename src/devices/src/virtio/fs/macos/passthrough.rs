@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use std::collections::btree_map;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -871,18 +871,19 @@ impl PassthroughFs {
         )
     }
 
-    /// The inodes whose cached data INC_EPOCH leaves alone, each once: the files the guest holds
-    /// open, and the directories it knows, whose listings it may cache without an open handle.
-    pub fn epoch_survivors(&self) -> BTreeSet<Inode> {
-        let mut inodes: BTreeSet<Inode> = self
+    /// The inodes whose cached data INC_EPOCH leaves alone, each once and with whether it is a
+    /// directory: the files the guest holds open, and the directories it knows, whose listings it
+    /// may cache without an open handle.
+    pub fn epoch_survivors(&self) -> BTreeMap<Inode, bool> {
+        let mut inodes: BTreeMap<Inode, bool> = self
             .handles
             .read()
             .unwrap()
             .values()
-            .map(|h| h.inode)
+            .map(|h| (h.inode, false))
             .collect();
         let known = self.inodes.read().unwrap();
-        inodes.extend(known.values().filter(|d| d.is_dir).map(|d| d.inode));
+        inodes.extend(known.values().filter(|d| d.is_dir).map(|d| (d.inode, true)));
         inodes
     }
 
@@ -3828,7 +3829,7 @@ mod tests {
         fs.lookup(CTX, fuse::ROOT_ID, c"closed").unwrap();
         fs.open(CTX, open, false, libc::O_RDONLY as u32).unwrap();
 
-        let want: BTreeSet<Inode> = [fuse::ROOT_ID, d, open].into();
+        let want: BTreeMap<Inode, bool> = [(fuse::ROOT_ID, true), (d, true), (open, false)].into();
         assert_eq!(fs.epoch_survivors(), want);
         std::fs::remove_dir_all(&dir).unwrap();
     }
