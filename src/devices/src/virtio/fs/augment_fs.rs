@@ -341,6 +341,10 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
             .create(ctx, parent, name, mode, kill_priv, flags, umask, extensions)
     }
 
+    fn read_downloads(&self, handle: Handle) -> bool {
+        self.inner.read_downloads(handle)
+    }
+
     fn read<W: io::Write + ZeroCopyWriter>(
         &self,
         ctx: Context,

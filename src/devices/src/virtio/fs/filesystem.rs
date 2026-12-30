@@ -706,6 +706,11 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
     }
 
+    /// Whether reading waits for a download, as for a file that is only in iCloud. A vCPU must not.
+    fn read_downloads(&self, handle: Self::Handle) -> bool {
+        false
+    }
+
     /// Read data from a file.
     ///
     /// Returns `size` bytes of data starting from offset `off` from the file associated with

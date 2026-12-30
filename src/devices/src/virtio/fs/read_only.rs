@@ -116,6 +116,10 @@ impl FileSystem for PassthroughFsRo {
         self.inner.open(ctx, inode, kill_priv, ro_flags)
     }
 
+    fn read_downloads(&self, handle: Handle) -> bool {
+        self.inner.read_downloads(handle)
+    }
+
     fn read<W: io::Write + ZeroCopyWriter>(
         &self,
         ctx: Context,

@@ -779,6 +779,15 @@ fn lstat(
     }
 }
 
+fn fstat_flags(fd: RawFd) -> u32 {
+    let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+    // SAFETY: the kernel only writes into `st`, which is valid when zeroed.
+    unsafe {
+        libc::fstat(fd, st.as_mut_ptr());
+        st.assume_init().st_flags
+    }
+}
+
 fn with_guest_owner(
     ctx: &Context,
     semantics: PermissionSemantics,
@@ -2418,6 +2427,15 @@ impl FileSystem for PassthroughFs {
                 added => added,
             }
         })
+    }
+
+    fn read_downloads(&self, handle: Handle) -> bool {
+        const SF_DATALESS: u32 = 0x4000_0000;
+        let Some(data) = self.handles.read().unwrap().get(&handle).cloned() else {
+            return false;
+        };
+        let fd = data.file.read().unwrap().as_raw_fd();
+        fstat_flags(fd) & SF_DATALESS != 0
     }
 
     fn open(

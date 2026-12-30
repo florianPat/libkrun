@@ -543,7 +543,11 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 let head = size_of::<OutHeader>() + size_of::<OpenOut>();
                 let room = w.available_bytes().saturating_sub(head);
-                if open_flags & KRUNFS_OPEN_READ == 0 || out.fh == 0 || room == 0 {
+                if open_flags & KRUNFS_OPEN_READ == 0
+                    || out.fh == 0
+                    || room == 0
+                    || self.fs.read_downloads(out.fh.into())
+                {
                     return reply_ok(Some(out), None, in_header.unique, w);
                 }
                 out.open_flags |= KRUNFS_OPEN_READ;
