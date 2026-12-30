@@ -104,6 +104,11 @@ extern "C" {
 
 extern "C" {
     fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+    fn dispatch_queue_attr_make_with_qos_class(
+        attr: *const c_void,
+        qos_class: u32,
+        relative_priority: i32,
+    ) -> *const c_void;
 }
 
 pub type Tag = [u8; 36];
@@ -156,7 +161,13 @@ pub fn start(server: Arc<FsServer>, root: &str, tag: Tag, socket: &str) -> std::
         if stream.is_null() {
             return Err(std::io::Error::other("FSEventStreamCreate failed"));
         }
-        let queue = dispatch_queue_create(c"fs notify events".as_ptr(), std::ptr::null());
+        // On a busy Mac a queue of default priority falls behind, and FSEvents drops events.
+        let attr = dispatch_queue_attr_make_with_qos_class(
+            std::ptr::null(),
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32,
+            0,
+        );
+        let queue = dispatch_queue_create(c"fs notify events".as_ptr(), attr);
         FSEventStreamSetDispatchQueue(stream, queue);
         if FSEventStreamStart(stream) == 0 {
             return Err(std::io::Error::other("FSEventStreamStart failed"));
