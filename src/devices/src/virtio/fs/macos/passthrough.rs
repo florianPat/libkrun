@@ -377,6 +377,7 @@ const LISTING_INDEX_MASK: u64 = (1 << LISTING_SHIFT) - 1;
 const LISTING_ID_MASK: u64 = (1 << 31) - 1;
 // In place of the listing id after the last entry: krunfs then does not ask for more. ("KRUN")
 const LISTING_END: u64 = 0x4b52_554e;
+const GUEST_PAGE: u32 = 4096;
 // Readers that stop early leave their listing behind; beyond this many the oldest goes.
 const MAX_LISTINGS: usize = 256;
 
@@ -1267,7 +1268,7 @@ impl PassthroughFs {
         }
 
         if handle == 0 {
-            return self.do_readdir_without_handle(inode, offset, plus, add_entry);
+            return self.do_readdir_without_handle(inode, size, offset, plus, add_entry);
         }
 
         let data = self
@@ -1309,11 +1310,13 @@ impl PassthroughFs {
         Ok(())
     }
 
-    // A read at offset 0 takes a new listing; sending its last entry drops it. Equal listings must get equal offsets: after a reader that
-    // stopped early, Linux completes its readdir cache only from the offset that reader reached.
+    // A read at offset 0 takes a new listing; sending its last entry, or reading past it, drops it.
+    // Equal listings must get equal offsets: after a reader that stopped early, Linux completes its
+    // readdir cache only from the offset that reader reached.
     fn do_readdir_without_handle<F>(
         &self,
         inode: Inode,
+        size: u32,
         offset: u64,
         plus: bool,
         mut add_entry: F,
@@ -1342,10 +1345,13 @@ impl PassthroughFs {
             None => self.take_listing(inode, plus.then_some(&mut attributes))?,
         };
 
+        // Linux asks for a page even if the program has room for less. Such a reader may come back for
+        // entries it was already sent.
+        let takes_all = size > GUEST_PAGE;
         let len = ds.entries.len() as u64;
         let mut done = index >= len;
         emit_dir_entries(&ds, index, &attributes, |mut entry, st| {
-            let last = entry.offset == len;
+            let last = takes_all && entry.offset == len;
             entry.offset |= if last { LISTING_END } else { id } << LISTING_SHIFT;
             let added = add_entry(entry, st)?;
             done |= last && added > 0;
@@ -3724,7 +3730,7 @@ mod tests {
     // One READDIR of the root without a handle: at most `per_call` names, and the offset to go on.
     fn read_without_handle(fs: &PassthroughFs, offset: u64, per_call: usize) -> (Vec<String>, u64) {
         let (mut names, mut next) = (Vec::new(), offset);
-        fs.readdir(CTX, fuse::ROOT_ID, 0, 4096, offset, |e| {
+        fs.readdir(CTX, fuse::ROOT_ID, 0, 32768, offset, |e| {
             if names.len() == per_call {
                 return Ok(0);
             }
@@ -3801,6 +3807,28 @@ mod tests {
             let expected = lstat(&CTX, PermissionSemantics::LinuxComplete, &path, true).unwrap();
             assert_eq!(st, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_reader_of_one_page_can_come_back_for_entries_it_was_sent() {
+        let fs = always_cached_share("small", &["a", "b", "c"]);
+        let read = |offset| {
+            let mut entries = Vec::new();
+            fs.readdir(CTX, fuse::ROOT_ID, 0, 4096, offset, |e| {
+                entries.push((e.name.to_vec(), e.offset));
+                Ok(1)
+            })
+            .unwrap();
+            entries
+        };
+        let sent = read(0);
+        for (name, _) in &sent[..2] {
+            let name = std::str::from_utf8(name).unwrap();
+            std::fs::remove_file(Path::new(&fs.cfg.root_dir).join(name)).unwrap();
+        }
+        assert_eq!(read(sent[1].1), sent[2..]);
+        assert!(read(sent[2].1).is_empty());
+        assert!(fs.dir_snapshots.lock().unwrap().is_empty());
     }
 
     #[test]
