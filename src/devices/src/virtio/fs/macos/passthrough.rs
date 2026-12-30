@@ -121,7 +121,10 @@ impl DirStream {
         for e in &self.entries {
             (e.ino, &e.name, e.type_).hash(&mut hasher);
         }
-        hasher.finish() & LISTING_ID_MASK
+        match hasher.finish() & LISTING_ID_MASK {
+            LISTING_END => LISTING_END + 1,
+            id => id,
+        }
     }
 
     fn fill_from_fd(&mut self, fd: RawFd) -> io::Result<()> {
@@ -188,6 +191,8 @@ impl DirStream {
 const LISTING_SHIFT: u32 = 32;
 const LISTING_INDEX_MASK: u64 = (1 << LISTING_SHIFT) - 1;
 const LISTING_ID_MASK: u64 = (1 << 31) - 1;
+// In place of the listing id after the last entry: krunfs then does not ask for more. ("KRUN")
+const LISTING_END: u64 = 0x4b52_554e;
 // Readers that stop early leave their listing behind; beyond this many the oldest goes.
 const MAX_LISTINGS: usize = 256;
 
@@ -1102,8 +1107,7 @@ impl PassthroughFs {
         Ok(())
     }
 
-    // A read at offset 0 takes a new listing; the guest reads it to its end, then once more past
-    // it, which drops the listing. Equal listings must get equal offsets: after a reader that
+    // A read at offset 0 takes a new listing; sending its last entry drops it. Equal listings must get equal offsets: after a reader that
     // stopped early, Linux completes its readdir cache only from the offset that reader reached.
     fn do_readdir_without_handle<F>(
         &self,
@@ -1115,6 +1119,9 @@ impl PassthroughFs {
         F: FnMut(DirEntry) -> io::Result<usize>,
     {
         let (id, index) = (offset >> LISTING_SHIFT, offset & LISTING_INDEX_MASK);
+        if id == LISTING_END {
+            return Ok(());
+        }
         let known = if offset == 0 {
             None
         } else {
@@ -1130,7 +1137,16 @@ impl PassthroughFs {
             None => self.take_listing(inode)?,
         };
 
-        if index as usize >= ds.entries.len() {
+        let len = ds.entries.len() as u64;
+        let mut done = index >= len;
+        emit_dir_entries(&ds, index, |mut entry| {
+            let last = entry.offset == len;
+            entry.offset |= if last { LISTING_END } else { id } << LISTING_SHIFT;
+            let added = add_entry(entry)?;
+            done |= last && added > 0;
+            Ok(added)
+        });
+        if done {
             let mut listings = self.dir_snapshots.lock().unwrap();
             let found = listings
                 .iter_mut()
@@ -1141,13 +1157,7 @@ impl PassthroughFs {
                     listings.remove(&key);
                 }
             }
-            return Ok(());
         }
-        let base = id << LISTING_SHIFT;
-        emit_dir_entries(&ds, index, |mut entry| {
-            entry.offset |= base;
-            add_entry(entry)
-        });
         Ok(())
     }
 
@@ -3518,6 +3528,17 @@ mod tests {
     }
 
     #[test]
+    fn readdir_without_handle_marks_the_last_entry() {
+        let fs = always_cached_share("last", &["a", "b", "c"]);
+        let (_, middle) = read_without_handle(&fs, 0, 2);
+        assert_ne!(middle >> LISTING_SHIFT, LISTING_END);
+        let (_, end) = read_without_handle(&fs, middle, 2);
+        assert_eq!(end >> LISTING_SHIFT, LISTING_END);
+        assert!(fs.dir_snapshots.lock().unwrap().is_empty());
+        assert!(read_without_handle(&fs, end, 2).0.is_empty());
+    }
+
+    #[test]
     fn readdir_without_handle_keeps_a_listing_per_reader() {
         let fs = always_cached_share("readers", &["a", "b", "c", "d"]);
         let (mut first, offset) = read_without_handle(&fs, 0, 2);
@@ -3546,7 +3567,7 @@ mod tests {
         std::fs::create_dir(Path::new(&fs.cfg.root_dir).join("d")).unwrap();
         std::fs::write(Path::new(&fs.cfg.root_dir).join("d/f"), b"").unwrap();
         let d = fs.lookup(CTX, fuse::ROOT_ID, c"d").unwrap().inode;
-        fs.readdir(CTX, d, 0, 4096, 0, |_| Ok(1)).unwrap();
+        fs.readdir(CTX, d, 0, 4096, 0, |_| Ok(0)).unwrap();
         assert_eq!(fs.dir_snapshots.lock().unwrap().len(), 1);
         fs.forget(CTX, d, 1);
         assert!(fs.dir_snapshots.lock().unwrap().is_empty());
