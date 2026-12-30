@@ -538,6 +538,10 @@ pub const ATTR_SUBMOUNT: u32 = 1;
 /// Kill suid and sgid if executable
 pub const OPEN_KILL_SUIDGID: u32 = 1;
 
+/// Not a FUSE flag: krunfs asks for the start of the file after the reply to an OPEN, and the reply
+/// confirms it.
+pub const KRUNFS_OPEN_READ: u32 = 1 << 31;
+
 // Message definitions follow.  It is safe to implement ByteValued for all of these
 // because they are POD types.
 

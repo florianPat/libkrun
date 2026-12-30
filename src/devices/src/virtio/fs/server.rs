@@ -521,7 +521,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn open(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn open(&self, in_header: InHeader, mut r: Reader, mut w: Writer) -> Result<usize> {
         let OpenIn {
             flags, open_flags, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -535,13 +535,41 @@ impl<F: FileSystem + Sync> Server<F> {
             flags,
         ) {
             Ok((handle, opts)) => {
-                let out = OpenOut {
+                let mut out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),
                     open_flags: opts.bits(),
                     ..Default::default()
                 };
 
-                reply_ok(Some(out), None, in_header.unique, w)
+                let head = size_of::<OutHeader>() + size_of::<OpenOut>();
+                let room = w.available_bytes().saturating_sub(head);
+                if open_flags & KRUNFS_OPEN_READ == 0 || out.fh == 0 || room == 0 {
+                    return reply_ok(Some(out), None, in_header.unique, w);
+                }
+                out.open_flags |= KRUNFS_OPEN_READ;
+                let data = ZCWriter(w.split_at(head).unwrap());
+                let count = self
+                    .fs
+                    .read(
+                        Context::from(in_header),
+                        in_header.nodeid.into(),
+                        out.fh.into(),
+                        data,
+                        room.min(MAX_BUFFER_SIZE as usize) as u32,
+                        0,
+                        None,
+                        flags,
+                    )
+                    .unwrap_or(0); // the guest then reads as usual and gets the error
+                let header = OutHeader {
+                    len: (head + count) as u32,
+                    error: 0,
+                    unique: in_header.unique,
+                };
+                w.write_all(header.as_slice())
+                    .map_err(Error::EncodeMessage)?;
+                w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
+                Ok(header.len as usize)
             }
             Err(e) => reply_error(e, in_header.unique, w),
         }
