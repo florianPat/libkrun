@@ -198,7 +198,8 @@ const RO_FD_CACHE_MAX: usize = 32768;
 
 struct RoFdCache {
     fds: HashMap<Inode, File>,
-    order: VecDeque<Inode>,
+    // Also holds inodes that have left `fds`.
+    inodes: Vec<Inode>,
     capacity: usize,
 }
 
@@ -206,7 +207,7 @@ impl RoFdCache {
     fn new(capacity: usize) -> Self {
         Self {
             fds: HashMap::new(),
-            order: VecDeque::new(),
+            inodes: Vec::new(),
             capacity,
         }
     }
@@ -215,20 +216,20 @@ impl RoFdCache {
         if self.capacity == 0 || self.fds.contains_key(&inode) {
             return;
         }
-        while self.fds.len() >= self.capacity {
-            match self.order.pop_front() {
-                Some(old) => {
-                    self.fds.remove(&old);
-                }
-                None => break,
-            }
+        // A random one: the oldest would be the next one needed when a tree with more files than
+        // fit is read again and again, so nothing would ever be found.
+        while self.fds.len() >= self.capacity && !self.inodes.is_empty() {
+            let old = self
+                .inodes
+                .swap_remove(rand::random_range(0..self.inodes.len()));
+            self.fds.remove(&old);
         }
-        if self.order.len() >= 2 * self.capacity {
+        if self.inodes.len() >= 2 * self.capacity {
             let fds = &self.fds;
-            self.order.retain(|i| fds.contains_key(i));
+            self.inodes.retain(|i| fds.contains_key(i));
         }
         self.fds.insert(inode, file);
-        self.order.push_back(inode);
+        self.inodes.push(inode);
     }
 }
 
@@ -3728,14 +3729,15 @@ mod tests {
     }
 
     #[test]
-    fn ro_fd_cache_evicts_the_oldest_entry_when_full() {
-        let mut cache = RoFdCache::new(16);
-        for inode in 0..=16 {
+    fn ro_fd_cache_still_hits_when_more_files_than_fit_are_read_in_turn() {
+        let mut cache = RoFdCache::new(80);
+        let mut hits = 0;
+        for inode in (0..100).cycle().take(1000) {
+            hits += usize::from(cache.fds.contains_key(&inode));
             cache.insert(inode, File::open("/dev/null").unwrap());
+            assert!(cache.fds.len() <= 80 && cache.fds.contains_key(&inode));
         }
-        assert_eq!(cache.fds.len(), 16);
-        assert!(!cache.fds.contains_key(&0));
-        assert!(cache.fds.contains_key(&16));
+        assert!(hits > 300, "{hits} hits");
     }
 
     #[test]
