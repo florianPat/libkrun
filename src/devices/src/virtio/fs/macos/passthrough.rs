@@ -93,6 +93,115 @@ struct Listing {
     stream: Arc<DirStream>,
 }
 
+// What getattrlistbulk() returns for one entry, in the order of the attribute bits.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct BulkEntry {
+    len: u32,
+    returned: libc::attribute_set_t,
+    name: libc::attrreference_t,
+    dev: i32,
+    obj_type: u32,
+    birthtime: libc::timespec,
+    mtime: libc::timespec,
+    ctime: libc::timespec,
+    atime: libc::timespec,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    flags: u32,
+    ino: u64,
+    nlink: u32,
+    alloc_size: i64,
+    block_size: u32,
+    size: i64,
+}
+
+// The same for the entries that only need a name.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct BulkName {
+    len: u32,
+    returned: libc::attribute_set_t,
+    name: libc::attrreference_t,
+    obj_type: u32,
+    ino: u64,
+}
+
+const BULK_NAME_ATTRS: u32 = libc::ATTR_CMN_RETURNED_ATTRS
+    | libc::ATTR_CMN_NAME
+    | libc::ATTR_CMN_OBJTYPE
+    | libc::ATTR_CMN_FILEID;
+const BULK_ATTRS: u32 = BULK_NAME_ATTRS
+    | libc::ATTR_CMN_DEVID
+    | libc::ATTR_CMN_CRTIME
+    | libc::ATTR_CMN_MODTIME
+    | libc::ATTR_CMN_CHGTIME
+    | libc::ATTR_CMN_ACCTIME
+    | libc::ATTR_CMN_OWNERID
+    | libc::ATTR_CMN_GRPID
+    | libc::ATTR_CMN_ACCESSMASK
+    | libc::ATTR_CMN_FLAGS;
+const BULK_FILE_ATTRS: u32 = libc::ATTR_FILE_LINKCOUNT
+    | libc::ATTR_FILE_ALLOCSIZE
+    | libc::ATTR_FILE_IOBLOCKSIZE
+    | libc::ATTR_FILE_DATALENGTH;
+// About as many entries as fit into the guest's READDIRPLUS of 32 KiB.
+const BULK_BUFFER: usize = 32768;
+
+impl BulkEntry {
+    // None for what must be asked by name: a directory may be a mount point, whose attributes here
+    // are those of the directory below it.
+    fn attributes(&self) -> Option<bindings::stat64> {
+        let kind = self.mode as u16 & libc::S_IFMT;
+        if self.returned.fileattr != BULK_FILE_ATTRS
+            || (kind != libc::S_IFREG && kind != libc::S_IFLNK)
+        {
+            return None;
+        }
+        let mut st: bindings::stat64 = unsafe { std::mem::zeroed() };
+        st.st_dev = self.dev;
+        st.st_mode = self.mode as u16;
+        st.st_nlink = self.nlink as u16;
+        st.st_ino = self.ino;
+        st.st_uid = self.uid;
+        st.st_gid = self.gid;
+        (st.st_atime, st.st_atime_nsec) = (self.atime.tv_sec, self.atime.tv_nsec);
+        (st.st_mtime, st.st_mtime_nsec) = (self.mtime.tv_sec, self.mtime.tv_nsec);
+        (st.st_ctime, st.st_ctime_nsec) = (self.ctime.tv_sec, self.ctime.tv_nsec);
+        (st.st_birthtime, st.st_birthtime_nsec) = (self.birthtime.tv_sec, self.birthtime.tv_nsec);
+        st.st_size = self.size;
+        st.st_blocks = self.alloc_size / 512;
+        st.st_blksize = self.block_size as i32;
+        st.st_flags = self.flags;
+        Some(st)
+    }
+}
+
+// `enum vtype` of <sys/vnode.h>
+fn dirent_type(vtype: u32) -> u8 {
+    match vtype {
+        1 => libc::DT_REG,
+        2 => libc::DT_DIR,
+        3 => libc::DT_BLK,
+        4 => libc::DT_CHR,
+        5 => libc::DT_LNK,
+        6 => libc::DT_SOCK,
+        7 => libc::DT_FIFO,
+        _ => libc::DT_UNKNOWN,
+    }
+}
+
+// exFAT's getattrlistbulk() reports other inode numbers and times than its stat().
+fn is_apfs(fd: RawFd) -> bool {
+    let mut fs = MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: the kernel only writes into `fs`, which is valid when zeroed.
+    unsafe {
+        libc::fstatfs(fd, fs.as_mut_ptr()) == 0
+            && CStr::from_ptr(fs.assume_init_ref().f_fstypename.as_ptr()) == c"apfs"
+    }
+}
+
 struct DirStream {
     entries: Vec<CachedDirEntry>,
     ready: bool,
@@ -124,6 +233,81 @@ impl DirStream {
         match hasher.finish() & LISTING_ID_MASK {
             LISTING_END => LISTING_END + 1,
             id => id,
+        }
+    }
+
+    // The listing, with the attributes of the files among its first entries. An error leaves the
+    // listing empty and `fd` at the start of the directory.
+    fn fill_with_attributes(&mut self, fd: RawFd) -> io::Result<Vec<Option<bindings::stat64>>> {
+        let result = self.read_bulk(fd);
+        if result.is_err() {
+            self.entries.clear();
+            unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+        }
+        result
+    }
+
+    fn read_bulk(&mut self, fd: RawFd) -> io::Result<Vec<Option<bindings::stat64>>> {
+        let mut attributes = Vec::new();
+        // An entry without file attributes is shorter than the `BulkEntry` that is read from it.
+        let mut buf = vec![0u8; BULK_BUFFER + size_of::<BulkEntry>()];
+        loop {
+            let first = self.entries.is_empty();
+            let mut wanted = libc::attrlist {
+                bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+                reserved: 0,
+                commonattr: if first { BULK_ATTRS } else { BULK_NAME_ATTRS },
+                volattr: 0,
+                dirattr: 0,
+                fileattr: if first { BULK_FILE_ATTRS } else { 0 },
+                forkattr: 0,
+            };
+            // SAFETY: the kernel writes at most `BULK_BUFFER` bytes into `buf`.
+            let count = unsafe {
+                libc::getattrlistbulk(
+                    fd,
+                    (&raw mut wanted).cast(),
+                    buf.as_mut_ptr().cast(),
+                    BULK_BUFFER,
+                    0,
+                )
+            };
+            if count < 0 {
+                return Err(linux_error(io::Error::last_os_error()));
+            }
+            if count == 0 {
+                return Ok(attributes);
+            }
+            let mut entry = buf.as_ptr();
+            for _ in 0..count {
+                // SAFETY: the kernel filled in `count` entries, each `len` bytes long with its name
+                // inside.
+                unsafe {
+                    let head = entry.cast::<BulkName>().read_unaligned();
+                    // Without one of these the fields after it are elsewhere.
+                    if head.returned.commonattr != wanted.commonattr {
+                        return Err(einval());
+                    }
+                    let (ino, obj_type) = if first {
+                        let full = entry.cast::<BulkEntry>().read_unaligned();
+                        attributes.push(full.attributes());
+                        (full.ino, full.obj_type)
+                    } else {
+                        (head.ino, head.obj_type)
+                    };
+                    let name = entry
+                        .add(std::mem::offset_of!(BulkName, name))
+                        .offset(head.name.attr_dataoffset as isize);
+                    // The length counts the NUL.
+                    let name = std::slice::from_raw_parts(name, head.name.attr_length as usize - 1);
+                    self.entries.push(CachedDirEntry {
+                        ino,
+                        name: name.into(),
+                        type_: dirent_type(obj_type),
+                    });
+                    entry = entry.add(head.len as usize);
+                }
+            }
         }
     }
 
@@ -583,26 +767,34 @@ fn lstat(
     // Safe because the kernel will only write data in `st` and we check the return
     // value.
     let res = unsafe { libc::lstat(c_path.as_ptr(), st.as_mut_ptr()) };
-    if res >= 0 {
-        // Safe because the kernel guarantees that the struct is now fully initialized.
-        let mut st = unsafe { st.assume_init() };
-        if !host {
-            match semantics {
-                PermissionSemantics::LinuxComplete => {
-                    let (uid, gid, mode) = get_xattr_lstat(c_path, st)?;
-                    stat_xattr_common(&mut st, uid, gid, mode)
-                }
-                PermissionSemantics::LinuxSimplified => {
-                    st.st_uid = ctx.uid;
-                    st.st_gid = ctx.gid;
-                    Ok(st)
-                }
-            }
-        } else {
+    if res < 0 {
+        return Err(linux_error(io::Error::last_os_error()));
+    }
+    // Safe because the kernel guarantees that the struct is now fully initialized.
+    let st = unsafe { st.assume_init() };
+    if host {
+        Ok(st)
+    } else {
+        with_guest_owner(ctx, semantics, c_path, st)
+    }
+}
+
+fn with_guest_owner(
+    ctx: &Context,
+    semantics: PermissionSemantics,
+    c_path: &CString,
+    mut st: bindings::stat64,
+) -> io::Result<bindings::stat64> {
+    match semantics {
+        PermissionSemantics::LinuxComplete => {
+            let (uid, gid, mode) = get_xattr_lstat(c_path, st)?;
+            stat_xattr_common(&mut st, uid, gid, mode)
+        }
+        PermissionSemantics::LinuxSimplified => {
+            st.st_uid = ctx.uid;
+            st.st_gid = ctx.gid;
             Ok(st)
         }
-    } else {
-        Err(linux_error(io::Error::last_os_error()))
     }
 }
 
@@ -1055,17 +1247,18 @@ impl PassthroughFs {
         handle: Handle,
         size: u32,
         offset: u64,
+        plus: bool,
         add_entry: F,
     ) -> io::Result<()>
     where
-        F: FnMut(DirEntry) -> io::Result<usize>,
+        F: FnMut(DirEntry, Option<bindings::stat64>) -> io::Result<usize>,
     {
         if size == 0 {
             return Ok(());
         }
 
         if handle == 0 {
-            return self.do_readdir_without_handle(inode, offset, add_entry);
+            return self.do_readdir_without_handle(inode, offset, plus, add_entry);
         }
 
         let data = self
@@ -1103,7 +1296,7 @@ impl PassthroughFs {
             ds.ready = true;
         }
 
-        emit_dir_entries(&ds, offset, add_entry);
+        emit_dir_entries(&ds, offset, &[], add_entry);
         Ok(())
     }
 
@@ -1113,10 +1306,11 @@ impl PassthroughFs {
         &self,
         inode: Inode,
         offset: u64,
+        plus: bool,
         mut add_entry: F,
     ) -> io::Result<()>
     where
-        F: FnMut(DirEntry) -> io::Result<usize>,
+        F: FnMut(DirEntry, Option<bindings::stat64>) -> io::Result<usize>,
     {
         let (id, index) = (offset >> LISTING_SHIFT, offset & LISTING_INDEX_MASK);
         if id == LISTING_END {
@@ -1131,18 +1325,20 @@ impl PassthroughFs {
                 .find(|l| l.inode == inode && l.id == id)
                 .map(|l| (id, l.stream.clone()))
         };
+        // Attributes go only into the reply they were read for: the guest takes them as of its request.
+        let mut attributes = Vec::new();
         let (id, ds) = match known {
             Some(known) => known,
             // Also for a reader whose listing was dropped: it goes on in a new one.
-            None => self.take_listing(inode)?,
+            None => self.take_listing(inode, plus.then_some(&mut attributes))?,
         };
 
         let len = ds.entries.len() as u64;
         let mut done = index >= len;
-        emit_dir_entries(&ds, index, |mut entry| {
+        emit_dir_entries(&ds, index, &attributes, |mut entry, st| {
             let last = entry.offset == len;
             entry.offset |= if last { LISTING_END } else { id } << LISTING_SHIFT;
-            let added = add_entry(entry)?;
+            let added = add_entry(entry, st)?;
             done |= last && added > 0;
             Ok(added)
         });
@@ -1161,10 +1357,19 @@ impl PassthroughFs {
         Ok(())
     }
 
-    fn take_listing(&self, inode: Inode) -> io::Result<(u64, Arc<DirStream>)> {
+    fn take_listing(
+        &self,
+        inode: Inode,
+        attributes: Option<&mut Vec<Option<bindings::stat64>>>,
+    ) -> io::Result<(u64, Arc<DirStream>)> {
         let mut ds = DirStream::new();
         let dir = self.open_inode(inode, libc::O_RDONLY)?;
-        if let Err(e) = ds.fill_from_fd(dir.as_raw_fd()) {
+        let fd = dir.as_raw_fd();
+        let filled = attributes.filter(|_| is_apfs(fd)).and_then(|attributes| {
+            *attributes = ds.fill_with_attributes(fd).ok()?;
+            Some(())
+        });
+        if let Err(e) = filled.map_or_else(|| ds.fill_from_fd(fd), Ok) {
             if ds.entries.is_empty() {
                 return Err(e);
             }
@@ -1177,6 +1382,7 @@ impl PassthroughFs {
             .values_mut()
             .find(|l| l.inode == inode && l.id == id)
         {
+            // Equal ids mean equal entries, so `attributes` fits this stream too.
             l.readers += 1;
             return Ok((id, l.stream.clone()));
         }
@@ -1534,7 +1740,7 @@ impl PassthroughFs {
             }
 
             unsafe { libc::close(fd) };
-            self.do_lookup(ctx, parent, name)
+            self.do_lookup(ctx, parent, name, None)
         }
     }
 
@@ -1573,10 +1779,17 @@ impl PassthroughFs {
             let ihandle = InodeHandle::Path(c_path);
             set_secctx(&ihandle, secctx, false)?
         };
-        self.do_lookup(ctx, parent, name)
+        self.do_lookup(ctx, parent, name, None)
     }
 
-    fn do_lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+    /// `known`: what lstat() returned for `name`, if the caller has just asked.
+    fn do_lookup(
+        &self,
+        ctx: Context,
+        parent: Inode,
+        name: &CStr,
+        known: Option<bindings::stat64>,
+    ) -> io::Result<Entry> {
         let parent_data = self
             .inodes
             .read()
@@ -1586,8 +1799,11 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let c_path = self.name_to_path(parent, name)?;
-        let st = lstat(&ctx, self.cfg.semantics, &c_path, false)
-            .map_err(|e| self.stale_if_unlinked(parent, e))?;
+        let st = match known {
+            Some(st) => with_guest_owner(&ctx, self.cfg.semantics, &c_path, st),
+            None => lstat(&ctx, self.cfg.semantics, &c_path, false),
+        }
+        .map_err(|e| self.stale_if_unlinked(parent, e))?;
 
         debug!(
             "lookup: inode={} path={}",
@@ -1683,15 +1899,20 @@ impl PassthroughFs {
     }
 }
 
-fn emit_dir_entries<F>(ds: &DirStream, mut offset: u64, mut add_entry: F)
-where
-    F: FnMut(DirEntry) -> io::Result<usize>,
+fn emit_dir_entries<F>(
+    ds: &DirStream,
+    mut offset: u64,
+    attributes: &[Option<bindings::stat64>],
+    mut add_entry: F,
+) where
+    F: FnMut(DirEntry, Option<bindings::stat64>) -> io::Result<usize>,
 {
     while let Some(entry) = ds.get_entry(offset) {
+        let st = attributes.get(offset as usize).copied().flatten();
         offset += 1;
 
         let name = entry.name;
-        match add_entry(entry) {
+        match add_entry(entry, st) {
             Ok(0) => return,
             Ok(_) => {}
             Err(e) => {
@@ -2050,7 +2271,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        match self.do_lookup(ctx, parent, name) {
+        match self.do_lookup(ctx, parent, name, None) {
             // A notified guest hears of a host create (INVAL_ENTRY, or INC_EPOCH after lost
             // events), so it may cache that the name is missing.
             Err(e)
@@ -2132,7 +2353,7 @@ impl FileSystem for PassthroughFs {
                     Some(mode & !umask),
                 )?;
             }
-            self.do_lookup(ctx, parent, name)
+            self.do_lookup(ctx, parent, name, None)
         } else {
             Err(linux_error(io::Error::last_os_error()))
         }
@@ -2149,12 +2370,14 @@ impl FileSystem for PassthroughFs {
         handle: Handle,
         size: u32,
         offset: u64,
-        add_entry: F,
+        mut add_entry: F,
     ) -> io::Result<()>
     where
         F: FnMut(DirEntry) -> io::Result<usize>,
     {
-        self.do_readdir(inode, handle, size, offset, add_entry)
+        self.do_readdir(inode, handle, size, offset, false, |dir_entry, _| {
+            add_entry(dir_entry)
+        })
     }
 
     fn readdirplus<F>(
@@ -2169,10 +2392,10 @@ impl FileSystem for PassthroughFs {
     where
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
-        self.do_readdir(inode, handle, size, offset, |dir_entry| {
+        self.do_readdir(inode, handle, size, offset, true, |dir_entry, st| {
             // The directory stream keeps each name without a NUL, and without "." and "..".
             let name = CString::new(dir_entry.name).map_err(|_| einval())?;
-            let entry = match self.do_lookup(ctx, inode, &name) {
+            let entry = match self.do_lookup(ctx, inode, &name, st) {
                 Ok(entry) => entry,
                 // A name removed since the directory was read still lists, without attributes,
                 // instead of ending the reply early.
@@ -2736,7 +2959,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
         if res == 0 {
-            self.do_lookup(ctx, newparent, newname)
+            self.do_lookup(ctx, newparent, newname, None)
         } else {
             Err(linux_error(io::Error::last_os_error()))
         }
@@ -2762,7 +2985,7 @@ impl FileSystem for PassthroughFs {
                 set_secctx(&ihandle, secctx, true)?
             };
 
-            let mut entry = self.do_lookup(ctx, parent, name)?;
+            let mut entry = self.do_lookup(ctx, parent, name, None)?;
             if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
                 let mode = libc::S_IFLNK | 0o777;
                 set_stat(
@@ -3525,6 +3748,41 @@ mod tests {
         let fs = always_cached_share("readdir", &["a", "b", "c", "d", "e"]);
         assert_eq!(list_without_handle(&fs, 2), ["a", "b", "c", "d", "e"]);
         assert!(fs.dir_snapshots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_listing_with_attributes_matches_readdir_and_lstat() {
+        let names: Vec<String> = (0..600).map(|i| format!("file-{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let fs = always_cached_share("bulk", &names);
+        let root = Path::new(&fs.cfg.root_dir);
+        std::fs::write(root.join("file-1"), vec![b'x'; 5000]).unwrap();
+        std::fs::hard_link(root.join("file-1"), root.join("hard")).unwrap();
+        std::os::unix::fs::symlink("file-1", root.join("link")).unwrap();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        let _socket = UnixListener::bind(root.join("s")).unwrap();
+
+        let dir = File::open(root).unwrap();
+        assert!(is_apfs(dir.as_raw_fd()));
+        let (mut bulk, mut plain) = (DirStream::new(), DirStream::new());
+        let attributes = bulk.fill_with_attributes(dir.as_raw_fd()).unwrap();
+        plain
+            .fill_from_fd(File::open(root).unwrap().as_raw_fd())
+            .unwrap();
+        assert_eq!(bulk.entries.len(), 604);
+        assert_eq!(bulk.content_id(), plain.content_id());
+
+        assert!(attributes.len() > 50 && attributes.len() < 604);
+        for (entry, st) in bulk.entries.iter().zip(attributes) {
+            let name = String::from_utf8_lossy(&entry.name).into_owned();
+            let Some(st) = st else {
+                assert!(name == "dir" || name == "s", "{name}");
+                continue;
+            };
+            let path = CString::new(root.join(&name).to_str().unwrap()).unwrap();
+            let expected = lstat(&CTX, PermissionSemantics::LinuxComplete, &path, true).unwrap();
+            assert_eq!(st, expected, "{name}");
+        }
     }
 
     #[test]
