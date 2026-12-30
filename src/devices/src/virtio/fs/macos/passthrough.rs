@@ -248,67 +248,87 @@ impl DirStream {
     }
 
     fn read_bulk(&mut self, fd: RawFd) -> io::Result<Vec<Option<bindings::stat64>>> {
+        let attributes = self.read_entries(fd, true)?;
+        let first = self.entries.len();
+        while !self.read_entries(fd, false)?.is_empty() {}
+        if self.entries.len() == first {
+            return Ok(attributes);
+        }
+        // The names of a large directory take longer than an event about a changed file, so its
+        // attributes are read again at the end.
+        unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+        let mut start = DirStream::new();
+        let attributes = start.read_entries(fd, true)?;
+        Ok(attributes
+            .into_iter()
+            .zip(start.entries.iter().zip(&self.entries))
+            .map(|(st, (now, listed))| st.filter(|_| now.name == listed.name))
+            .collect())
+    }
+
+    // Adds what one call returns, nothing at the end. The result has an item for each new entry.
+    fn read_entries(
+        &mut self,
+        fd: RawFd,
+        first: bool,
+    ) -> io::Result<Vec<Option<bindings::stat64>>> {
         let mut attributes = Vec::new();
         // An entry without file attributes is shorter than the `BulkEntry` that is read from it.
         let mut buf = vec![0u8; BULK_BUFFER + size_of::<BulkEntry>()];
-        loop {
-            let first = self.entries.is_empty();
-            let mut wanted = libc::attrlist {
-                bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-                reserved: 0,
-                commonattr: if first { BULK_ATTRS } else { BULK_NAME_ATTRS },
-                volattr: 0,
-                dirattr: 0,
-                fileattr: if first { BULK_FILE_ATTRS } else { 0 },
-                forkattr: 0,
-            };
-            // SAFETY: the kernel writes at most `BULK_BUFFER` bytes into `buf`.
-            let count = unsafe {
-                libc::getattrlistbulk(
-                    fd,
-                    (&raw mut wanted).cast(),
-                    buf.as_mut_ptr().cast(),
-                    BULK_BUFFER,
-                    0,
-                )
-            };
-            if count < 0 {
-                return Err(linux_error(io::Error::last_os_error()));
-            }
-            if count == 0 {
-                return Ok(attributes);
-            }
-            let mut entry = buf.as_ptr();
-            for _ in 0..count {
-                // SAFETY: the kernel filled in `count` entries, each `len` bytes long with its name
-                // inside.
-                unsafe {
-                    let head = entry.cast::<BulkName>().read_unaligned();
-                    // Without one of these the fields after it are elsewhere.
-                    if head.returned.commonattr != wanted.commonattr {
-                        return Err(einval());
-                    }
-                    let (ino, obj_type) = if first {
-                        let full = entry.cast::<BulkEntry>().read_unaligned();
-                        attributes.push(full.attributes());
-                        (full.ino, full.obj_type)
-                    } else {
-                        (head.ino, head.obj_type)
-                    };
-                    let name = entry
-                        .add(std::mem::offset_of!(BulkName, name))
-                        .offset(head.name.attr_dataoffset as isize);
-                    // The length counts the NUL.
-                    let name = std::slice::from_raw_parts(name, head.name.attr_length as usize - 1);
-                    self.entries.push(CachedDirEntry {
-                        ino,
-                        name: name.into(),
-                        type_: dirent_type(obj_type),
-                    });
-                    entry = entry.add(head.len as usize);
+        let mut wanted = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: if first { BULK_ATTRS } else { BULK_NAME_ATTRS },
+            volattr: 0,
+            dirattr: 0,
+            fileattr: if first { BULK_FILE_ATTRS } else { 0 },
+            forkattr: 0,
+        };
+        // SAFETY: the kernel writes at most `BULK_BUFFER` bytes into `buf`.
+        let count = unsafe {
+            libc::getattrlistbulk(
+                fd,
+                (&raw mut wanted).cast(),
+                buf.as_mut_ptr().cast(),
+                BULK_BUFFER,
+                0,
+            )
+        };
+        if count < 0 {
+            return Err(linux_error(io::Error::last_os_error()));
+        }
+        let mut entry = buf.as_ptr();
+        for _ in 0..count {
+            // SAFETY: the kernel filled in `count` entries, each `len` bytes long with its name
+            // inside.
+            unsafe {
+                let head = entry.cast::<BulkName>().read_unaligned();
+                // Without one of these the fields after it are elsewhere.
+                if head.returned.commonattr != wanted.commonattr {
+                    return Err(einval());
                 }
+                let (ino, obj_type) = if first {
+                    let full = entry.cast::<BulkEntry>().read_unaligned();
+                    attributes.push(full.attributes());
+                    (full.ino, full.obj_type)
+                } else {
+                    attributes.push(None);
+                    (head.ino, head.obj_type)
+                };
+                let name = entry
+                    .add(std::mem::offset_of!(BulkName, name))
+                    .offset(head.name.attr_dataoffset as isize);
+                // The length counts the NUL.
+                let name = std::slice::from_raw_parts(name, head.name.attr_length as usize - 1);
+                self.entries.push(CachedDirEntry {
+                    ino,
+                    name: name.into(),
+                    type_: dirent_type(obj_type),
+                });
+                entry = entry.add(head.len as usize);
             }
         }
+        Ok(attributes)
     }
 
     fn fill_from_fd(&mut self, fd: RawFd) -> io::Result<()> {
@@ -982,6 +1002,7 @@ pub struct PassthroughFs {
     // listing id, with their directory. Each entry's offset carries the id in its high bits, so
     // every reader keeps its own listing.
     dir_snapshots: Mutex<BTreeMap<u64, Listing>>,
+    host_events: AtomicU64,
     next_listing: AtomicU64,
 
     ro_fds: Mutex<RoFdCache>,
@@ -1028,6 +1049,7 @@ impl PassthroughFs {
             next_handle: AtomicU64::new(1),
 
             dir_snapshots: Mutex::new(BTreeMap::new()),
+            host_events: AtomicU64::new(0),
             next_listing: AtomicU64::new(0),
 
             ro_fds: Mutex::new(RoFdCache::new(ro_fd_cache_capacity())),
@@ -1061,6 +1083,11 @@ impl PassthroughFs {
         } else {
             (attr.min(UNNOTIFIED_TIMEOUT), entry.min(UNNOTIFIED_TIMEOUT))
         }
+    }
+
+    /// To be called before looking up the inodes that new events are about.
+    pub fn note_host_events(&self) {
+        self.host_events.fetch_add(1, Ordering::SeqCst);
     }
 
     /// What is at a host path: `None` if nothing, else the inode the guest knows it by, if any.
@@ -1797,13 +1824,13 @@ impl PassthroughFs {
         self.do_lookup(ctx, parent, name, None)
     }
 
-    /// `known`: what lstat() returned for `name`, if the caller has just asked.
+    /// `known`: what lstat() returned for `name`, and `host_events` before that.
     fn do_lookup(
         &self,
         ctx: Context,
         parent: Inode,
         name: &CStr,
-        known: Option<bindings::stat64>,
+        known: Option<(bindings::stat64, u64)>,
     ) -> io::Result<Entry> {
         let parent_data = self
             .inodes
@@ -1814,19 +1841,30 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let c_path = self.name_to_path(parent, name)?;
-        let st = match known {
-            Some(st) => with_guest_owner(&ctx, self.cfg.semantics, &c_path, st),
-            None => lstat(&ctx, self.cfg.semantics, &c_path, false),
+        let events = || self.host_events.load(Ordering::SeqCst);
+        let ask = || {
+            lstat(&ctx, self.cfg.semantics, &c_path, false)
+                .map_err(|e| self.stale_if_unlinked(parent, e))
+        };
+        let (st, before) = match known.filter(|(_, before)| *before == events()) {
+            Some((st, before)) => (
+                with_guest_owner(&ctx, self.cfg.semantics, &c_path, st)?,
+                before,
+            ),
+            None => {
+                let before = events();
+                (ask()?, before)
+            }
+        };
+        let entry = self.track_inode(st, parent_data.dev);
+        if events() == before {
+            return Ok(entry);
         }
-        .map_err(|e| self.stale_if_unlinked(parent, e))?;
-
-        debug!(
-            "lookup: inode={} path={}",
-            st.st_ino,
-            c_path.to_str().unwrap()
-        );
-
-        Ok(self.track_inode(st, parent_data.dev))
+        // An event about this file did not reach the guest if it was handled before the inode was
+        // known. Its reference keeps it known until the second answer.
+        let again = ask().map(|st| self.track_inode(st, parent_data.dev));
+        self.forget_inodes([(entry.inode, 1)]);
+        again
     }
 
     /// The entry for a file with these attributes, with one more reference to its inode.
@@ -2407,10 +2445,11 @@ impl FileSystem for PassthroughFs {
     where
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
+        let before = self.host_events.load(Ordering::SeqCst);
         self.do_readdir(inode, handle, size, offset, true, |dir_entry, st| {
             // The directory stream keeps each name without a NUL, and without "." and "..".
             let name = CString::new(dir_entry.name).map_err(|_| einval())?;
-            let entry = match self.do_lookup(ctx, inode, &name, st) {
+            let entry = match self.do_lookup(ctx, inode, &name, st.map(|st| (st, before))) {
                 Ok(entry) => entry,
                 // A name removed since the directory was read still lists, without attributes,
                 // instead of ending the reply early.
@@ -3829,6 +3868,27 @@ mod tests {
         assert_eq!(read(sent[1].1), sent[2..]);
         assert!(read(sent[2].1).is_empty());
         assert!(fs.dir_snapshots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_host_event_before_an_inode_is_known_makes_its_attributes_old() {
+        let fs = always_cached_share("events", &["a"]);
+        let path = Path::new(&fs.cfg.root_dir).join("a");
+        let old = std::fs::metadata(&path).unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let st = lstat(&CTX, PermissionSemantics::LinuxComplete, &c_path, true).unwrap();
+        std::fs::write(&path, b"longer").unwrap();
+
+        let size = |known| {
+            let entry = fs.do_lookup(CTX, fuse::ROOT_ID, c"a", known).unwrap();
+            fs.forget(CTX, entry.inode, 1);
+            entry.attr.st_size
+        };
+        assert_eq!(size(Some((st, 0))), old.len() as i64);
+        fs.note_host_events();
+        assert_eq!(size(Some((st, 0))), 6);
+        assert_eq!(size(None), 6);
+        assert_eq!(fs.inodes.read().unwrap().values().count(), 1);
     }
 
     #[test]

@@ -309,6 +309,7 @@ extern "C" fn on_events(
         return;
     };
 
+    fs.note_host_events();
     let mut messages = Vec::new();
     let mut seen = HashSet::new();
     for (&path, &flags) in paths.iter().zip(flags) {
