@@ -92,14 +92,97 @@ impl Display for Error {
 
 pub type Result<T> = result::Result<T, Error>;
 
+// <mach/memory_object_types.h>, <mach/vm_statistics.h> and <mach/vm_inherit.h>
+const MAP_MEM_LEDGER_TAGGED: libc::vm_prot_t = 0x002000;
+const MAP_MEM_NAMED_CREATE: libc::vm_prot_t = 0x020000;
+const VM_FLAGS_OVERWRITE: libc::c_int = 0x4000;
+const VM_INHERIT_NONE: libc::c_uint = 2;
+
+unsafe extern "C" {
+    fn mach_task_self() -> libc::mach_port_t;
+    fn mach_make_memory_entry_64(
+        target_task: libc::mach_port_t,
+        size: *mut u64,
+        offset: u64,
+        permission: libc::vm_prot_t,
+        object_handle: *mut libc::mach_port_t,
+        parent_entry: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+    fn mach_vm_map(
+        target_task: libc::mach_port_t,
+        address: *mut u64,
+        size: u64,
+        mask: u64,
+        flags: libc::c_int,
+        object: libc::mach_port_t,
+        offset: u64,
+        copy: libc::boolean_t,
+        cur_protection: libc::vm_prot_t,
+        max_protection: libc::vm_prot_t,
+        inheritance: libc::c_uint,
+    ) -> libc::kern_return_t;
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
+
+/// Maps `len` bytes of fresh anonymous memory at `host_addr`.
+///
+/// The memory footprint of a process counts a page of mmap()ed memory once for the process and once
+/// more for its guest when both have touched it. A ledger-tagged object is counted by its pages.
+///
+/// # Safety
+///
+/// The caller gives up what is mapped there.
+unsafe fn map_fresh_block(host_addr: *mut u8, len: u64) -> io::Result<()> {
+    let check = |call: &str, ret: libc::kern_return_t| match ret {
+        libc::KERN_SUCCESS => Ok(()),
+        ret => Err(io::Error::other(format!("{call} returned {ret}"))),
+    };
+    let rw = libc::VM_PROT_READ | libc::VM_PROT_WRITE;
+    let rwx = rw | libc::VM_PROT_EXECUTE;
+    let (mut size, mut object, mut address) = (len, 0, host_addr as u64);
+    // SAFETY: the pointers are to locals, and the caller vouches for the range that is replaced.
+    unsafe {
+        let task = mach_task_self();
+        check(
+            "mach_make_memory_entry_64()",
+            mach_make_memory_entry_64(
+                task,
+                &mut size,
+                0,
+                MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | rwx,
+                &mut object,
+                0,
+            ),
+        )?;
+        let ret = mach_vm_map(
+            task,
+            &mut address,
+            len,
+            0,
+            VM_FLAGS_OVERWRITE,
+            object,
+            0,
+            0,
+            rw,
+            rwx,
+            VM_INHERIT_NONE,
+        );
+        // The mapping holds the object.
+        mach_port_deallocate(task, object);
+        check("mach_vm_map()", ret)
+    }
+}
+
 /// Maps fresh anonymous memory over the `len` bytes of guest memory at `guest_addr`, whose host
-/// address is `host_addr`, with one mmap() for each block of `RECLAIM_BLOCK_SIZE` guest physical
-/// addresses (the part of it that is in the range). XNU keeps these mappings apart, as the tests
-/// check, so each block is a VM object of its own, which is freed with all of its pages when the
+/// address is `host_addr`, with one VM object for each block of `RECLAIM_BLOCK_SIZE` guest physical
+/// addresses (the part of it that is in the range), which is freed with all of its pages when the
 /// block is replaced.
 ///
-/// A block that can't be replaced keeps its pages, because XNU puts them back when a MAP_FIXED
-/// mmap() fails. The other blocks are replaced anyway, and the first error is returned.
+/// A block that can't be replaced keeps its pages. The other blocks are replaced anyway, and the
+/// first error is returned.
 ///
 /// # Safety
 ///
@@ -112,17 +195,13 @@ unsafe fn map_fresh_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> io:
         let block_end = (addr + 1).next_multiple_of(RECLAIM_BLOCK_SIZE).min(end);
         // SAFETY: the block is within the range, which the caller vouches for.
         let ret = unsafe {
-            libc::mmap(
-                host_addr.add((addr - guest_addr) as usize).cast(),
-                (block_end - addr) as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
-                -1,
-                0,
+            map_fresh_block(
+                host_addr.wrapping_add((addr - guest_addr) as usize),
+                block_end - addr,
             )
         };
-        if ret == libc::MAP_FAILED && first_err.is_none() {
-            first_err = Some(io::Error::last_os_error());
+        if let Err(e) = ret {
+            first_err.get_or_insert(e);
         }
         addr = block_end;
     }
