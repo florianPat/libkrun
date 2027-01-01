@@ -76,24 +76,32 @@ fn proxy_fd_create(id: u64) -> Result<OwnedFd, ProxyError> {
     };
 
     #[cfg(target_os = "macos")]
-    set_nosigpipe(&fd);
+    prepare_stream(&fd);
 
     Ok(fd)
 }
 
 #[cfg(target_os = "macos")]
-fn set_nosigpipe(fd: &OwnedFd) {
+fn prepare_stream(fd: &OwnedFd) {
+    // macOS gives an AF_UNIX stream 8 KiB each way, and the sender's buffer bounds the flow.
+    const BUFFER_SIZE: libc::c_int = 1024 * 1024;
+
     // nix doesn't provide an abstraction for SO_NOSIGPIPE, fall back to libc.
-    let option_value: libc::c_int = 1;
-    unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            &option_value as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&option_value) as libc::socklen_t,
-        )
-    };
+    for (name, value) in [
+        (libc::SO_NOSIGPIPE, 1),
+        (libc::SO_SNDBUF, BUFFER_SIZE),
+        (libc::SO_RCVBUF, BUFFER_SIZE),
+    ] {
+        unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+    }
 }
 
 impl UnixProxy {
@@ -882,7 +890,7 @@ impl Proxy for UnixAcceptorProxy {
                     // Safe because we've just obtained the FD from the `accept` call above.
                     let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
                     #[cfg(target_os = "macos")]
-                    set_nosigpipe(&new_fd);
+                    prepare_stream(&new_fd);
                     update.new_proxy = Some((
                         self.peer_port,
                         new_fd,
@@ -934,7 +942,7 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let socket = OwnedFd::from(socket);
         #[cfg(target_os = "macos")]
-        set_nosigpipe(&socket);
+        prepare_stream(&socket);
         let ring = GuestQueue::new(GuestAddress(0), mem, 2 * RX_BUFFERS);
         for i in 0..RX_BUFFERS {
             let addr = RX_BUFFER_BASE + u64::from(i) * 0x100;
@@ -1039,6 +1047,16 @@ mod tests {
 
         with_packet(&mem, 0, b"lost", |pkt| proxy.sendmsg(pkt));
         assert_eq!(ring.used.idx.get(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn created_sockets_get_large_buffers() {
+        use nix::sys::socket::{getsockopt, sockopt};
+
+        let fd = proxy_fd_create(1).unwrap();
+        assert_eq!(getsockopt(&fd, sockopt::SndBuf).unwrap(), 1024 * 1024);
+        assert_eq!(getsockopt(&fd, sockopt::RcvBuf).unwrap(), 1024 * 1024);
     }
 
     fn pattern(len: usize) -> Vec<u8> {
