@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::fs::File;
 use std::result;
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -65,6 +66,7 @@ pub struct BlockWorker {
     disk: DiskProperties,
     poll: Duration,
     readahead: Option<WriteReadahead>,
+    lazy_sync: Option<LazySync>,
     stop_fd: EventFd,
 }
 
@@ -123,6 +125,41 @@ impl WriteReadahead {
     }
 }
 
+/// Syncs the image in the background, at most `delay` after a FLUSH that was completed without waiting for it. A crash
+/// of the host can then lose or reorder the writes since the last sync, which can damage the guest's file system.
+struct LazySync(SyncSender<()>);
+
+impl LazySync {
+    fn from_env(file: &Option<Arc<File>>) -> Option<Self> {
+        let ms: u64 = std::env::var("KRUN_BLK_LAZY_SYNC_MS").ok()?.parse().ok()?;
+        let file = file.clone().filter(|_| ms > 0)?;
+        Self::new(Duration::from_millis(ms), move || file.sync_all())
+    }
+
+    fn new(delay: Duration, sync: impl Fn() -> io::Result<()> + Send + 'static) -> Option<Self> {
+        let (tx, rx) = sync_channel(1);
+        thread::Builder::new()
+            .name("block sync".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    thread::sleep(delay);
+                    // Before the sync: a FLUSH that arrives while it runs needs another one.
+                    let _ = rx.try_recv();
+                    if let Err(e) = sync() {
+                        error!("background sync of the disk image failed: {e}");
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self(tx))
+    }
+
+    fn request(&self) {
+        // A full channel means that a sync is already due.
+        let _ = self.0.try_send(());
+    }
+}
+
 impl BlockWorker {
     pub fn new(
         device_queue: DeviceQueue,
@@ -143,6 +180,7 @@ impl BlockWorker {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0),
             ),
+            lazy_sync: LazySync::from_env(&raw_file),
             readahead: WriteReadahead::new(raw_file),
             stop_fd,
         }
@@ -330,7 +368,10 @@ impl BlockWorker {
                 CacheType::Writeback => {
                     let diskfile = self.disk.file.lock().unwrap();
                     diskfile.flush().map_err(RequestError::FlushingToDisk)?;
-                    diskfile.sync().map_err(RequestError::FlushingToDisk)?;
+                    match &self.lazy_sync {
+                        Some(lazy) => lazy.request(),
+                        None => diskfile.sync().map_err(RequestError::FlushingToDisk)?,
+                    }
                     Ok(0)
                 }
                 CacheType::Unsafe => Ok(0),
@@ -404,6 +445,7 @@ fn sector_offset(sector: u64) -> result::Result<u64, RequestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn sector_offset_overflow_is_rejected() {
@@ -433,5 +475,26 @@ mod tests {
         assert!(s.1 > off && s.1 <= off + (256 << 10));
         ra.note_write(off, 64 << 10);
         assert!(ra.streams.iter().any(|s| s.0 == off), "large writes are ignored");
+    }
+
+    #[test]
+    fn lazy_sync_merges_requests_and_never_drops_the_last() {
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let count = syncs.clone();
+        let lazy = LazySync::new(Duration::from_millis(50), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        for _ in 0..100 {
+            lazy.request();
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert!((1..=2).contains(&syncs.load(Ordering::SeqCst)));
+
+        let before = syncs.load(Ordering::SeqCst);
+        lazy.request();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(syncs.load(Ordering::SeqCst), before + 1);
     }
 }
